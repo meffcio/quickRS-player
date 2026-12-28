@@ -119,6 +119,9 @@ AI model, no upload, and the same take always gets the same answer. See
   notation if you like (`S`), or RS's 3D note highway (`V`). Lead, rhythm and
   bass are a key apart. Full view (`F`) is all tab or all highway. 7- and
   8-string songs show every string.
+* **[Two players](docs/PLAYING.md#two-players)** (experimental, off until you
+  turn it on). A second guitar with its own part, sound and score, in one window
+  or two.
 * **Loops and slowing down.** Drag across bars on the tab to loop them
   (right-click a bar for more), `L` loops the section, and `-` and `=` take the
   speed from 25% to 150% without changing the pitch. Hard spots are remembered:

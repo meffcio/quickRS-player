@@ -145,6 +145,7 @@ pub struct AppState {
     /// The open song's part: its tuning (offsets per string), capo and whether it's a bass part (P54.39d: the
     /// guitar setup's open strings follow it). None with no song open.
     pub song_tuning: Option<(Vec<i32>, i32, bool)>,
+    pub second_menu: Option<crate::duet::MenuStatus>,
 }
 
 impl AppState {
@@ -168,6 +169,7 @@ impl AppState {
         // reviews.json read on a thread from now (Home's Carry on card asks for it soon: P54.39c, D591)
         crate::player::history::preload(&data.root.join("reviews.json"));
         let mut config = Config::load(data.config());
+        crate::duet::migrate_volume(&mut config);
         // a new version's first start: the user's files as the old version left them (P54.39c, D594; Update now
         // made one already, before swapping: not twice)
         backup_on_new_version(&data, &config);
@@ -338,6 +340,7 @@ impl AppState {
             },
             updater,
             song_tuning: None,
+            second_menu: None,
         }
     }
 
@@ -392,6 +395,7 @@ impl AppState {
             takes,
             updater: crate::update::Updater::new(None),
             song_tuning: None,
+            second_menu: None,
             data,
         }
     }

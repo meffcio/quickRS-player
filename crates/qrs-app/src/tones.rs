@@ -106,6 +106,9 @@ pub fn current(cfg: &Config) -> ToneSpec {
 
 /// The name of the tone outside songs.
 pub fn outside(cfg: &Config) -> &'static str {
+    if cfg.second {
+        return crate::duet::outside(cfg);
+    }
     name_of(&spec_of(&cfg.str("tone_v2", "as is"), ToneParams::default()))
 }
 

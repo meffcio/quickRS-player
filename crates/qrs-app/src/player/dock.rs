@@ -13,15 +13,15 @@
 //! is config.json `<page>_full_<id>` (`tab_full_score` / `hw_full_score` are P54.21's and P47.1's keys), open by default.
 
 use eframe::egui;
-use egui::{Align2, CursorIcon, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use qrs_library::Config;
 use qrs_ui::icons::{self, Icon};
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
-use qrs_ui::theme::t;
+use qrs_ui::theme::{fmt_time, t};
 use qrs_ui::tip::Tip;
 use qrs_ui::units::px;
-use qrs_ui::widgets::interact;
+use qrs_ui::widgets::{ButtonStyle, button, interact};
 
 use super::PlayerView;
 use super::tiles::caps_in;
@@ -50,11 +50,80 @@ pub struct Panel {
     pub longest: fn(&PlayerView) -> Vec<String>,
 }
 
+/// A panel as the dock itself sees it this frame: its name, its open size and its pill's words. What an open one
+/// shows is drawn by the page ([`Dock::paint`]'s `draw`).
+pub struct Card {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub size: Vec2,
+    pub pill: String,
+    /// See [`Panel::longest`].
+    pub longest: Vec<String>,
+}
+
+/// What a frame of the dock asks of its page.
+#[derive(Default)]
+pub struct Painted {
+    pub tip: Option<(Tip, Pos2, Align2)>,
+    /// A panel to open (true) or fold (false): kept with [`set_open`].
+    pub set: Option<(&'static str, bool)>,
+}
+
+/// Whose cards they are: draws what's in them.
+pub trait Owner {
+    /// An open panel's content in `r`, on its `plate`; returns the height used.
+    fn open(&mut self, id: &'static str, ui: &Ui, plate: Rect, r: Rect) -> f32;
+    /// Under a pill's words (`words` wide), over its plate: returns their inks.
+    fn pill(&mut self, _id: &str, _glass: &Ui, _r: Rect, _words: f32, inks: [Color32; 3]) -> [Color32; 3] {
+        inks
+    }
+}
+
+impl<F: FnMut(&'static str, &Ui, Rect) -> f32> Owner for F {
+    fn open(&mut self, id: &'static str, ui: &Ui, _plate: Rect, r: Rect) -> f32 {
+        self(id, ui, r)
+    }
+}
+
+/// Player 1's full screens.
+struct First<'a> {
+    v: &'a mut PlayerView,
+    st: &'a mut AppState,
+    page: Page,
+    panels: &'a [Panel],
+}
+
+impl Owner for First<'_> {
+    fn open(&mut self, id: &'static str, ui: &Ui, plate: Rect, r: Rect) -> f32 {
+        let Some(p) = self.panels.iter().find(|p| p.id == id) else {
+            return 0.0;
+        };
+        // on a streak the score's whole plate is the molten card (P62.8)
+        self.v.melt_dock = (id == "score").then_some((plate, self.page == Page::Highway));
+        let h = (p.draw)(self.v, ui, self.st, r);
+        if id == "score" {
+            self.v.hw_score_rect = Rect::from_min_size(r.min, vec2(r.width(), h));
+        }
+        h
+    }
+
+    fn pill(&mut self, id: &str, glass: &Ui, r: Rect, words: f32, inks: [Color32; 3]) -> [Color32; 3] {
+        self.v.melt_dock = (id == "score").then_some((r, self.page == Page::Highway));
+        if id != "score" {
+            return inks;
+        }
+        let kind = qrs_ui::molten::Kind::Dock;
+        self.v.melt_strip(glass.painter(), r, 22.0, words, kind, inks)
+    }
+}
+
 /// Which full screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Tab,
     Highway,
+    /// Player 2's own window, in either view.
+    Second,
 }
 
 impl Page {
@@ -62,6 +131,7 @@ impl Page {
         match self {
             Page::Tab => "tab",
             Page::Highway => "hw",
+            Page::Second => "p2",
         }
     }
 }
@@ -71,15 +141,65 @@ pub fn open_key(page: Page, id: &str) -> String {
     format!("{}_full_{id}", page.prefix())
 }
 
-/// Open by default on the highway, but for the Shapes (a pill there, so the stage shows: D1116); on the tab, pills until opened (D562, kept by D683: pills are what floats over the
-/// lower rows least).
+/// Open by default on the highway, but for the Shapes and the parts (pills there, so the stage shows: D1116); on the
+/// tab, pills until opened (D562, kept by D683: pills are what floats over the lower rows least).
 pub fn is_open(cfg: &Config, page: Page, id: &str) -> bool {
-    let first = page == Page::Highway && id != super::shapes_tile::KEY;
+    let first = page == Page::Highway && id != super::shapes_tile::KEY && id != PART;
     cfg.bool(&open_key(page, id), first)
 }
 
 pub fn set_open(cfg: &mut Config, page: Page, id: &str, open: bool) {
     cfg.set(&open_key(page, id), open);
+}
+
+/// The panel of the song's parts, in Player 1's full screens and in Player 2's window.
+pub const PART: &str = "part";
+const PART_W: f32 = 290.0;
+/// A row of the parts' keys, two to a row.
+const PART_ROW: f32 = 38.0;
+
+pub fn part_size(parts: usize) -> Vec2 {
+    vec2(px(PART_W), px(44.0 + PART_ROW * parts.div_ceil(2) as f32))
+}
+
+/// Draws the parts panel in `r`: a key for each of `parts` (the one at `picked` lit, the first `keys` with their number
+/// key), and under them the tuning and the time. `who` tells the two players' keys apart. Returns the part clicked.
+pub fn part_keys(
+    ui: &Ui,
+    r: Rect,
+    who: &str,
+    (parts, picked, keys): (&[String], usize, usize),
+    (tuning, now): (&str, f64),
+) -> Option<usize> {
+    let pad = px(12.0);
+    let w = (r.width() - 2.0 * pad - px(8.0)) / 2.0;
+    let mut clicked = None;
+    for (i, name) in parts.iter().enumerate() {
+        let at = pos2(
+            r.left() + pad + (i % 2) as f32 * (w + px(8.0)),
+            r.top() + px(20.0) + (i / 2) as f32 * px(PART_ROW),
+        );
+        let key = Rect::from_min_size(at, vec2(w, px(32.0)));
+        let hint = if i < keys {
+            (i + 1).to_string()
+        } else {
+            String::new()
+        };
+        if button(ui, key, (who, i), name, &hint, ButtonStyle::active(i == picked)).clicked() {
+            clicked = Some(i);
+        }
+    }
+    txt(
+        ui.painter(),
+        &format!("{tuning}  ·  {}", fmt_time(now.max(0.0))),
+        pos2(r.center().x, r.top() + part_size(parts.len()).y - px(13.0)),
+        13.0,
+        t().text_2,
+        600,
+        Align2::CENTER_CENTER,
+        Some(r.width() - 2.0 * pad),
+    );
+    clicked
 }
 
 /// The corner a stack starts from.
@@ -254,6 +374,41 @@ pub fn layout(
     }
 }
 
+/// The last card tucked in under (from a bottom corner: over) one of the others, when a row of them all has no clear
+/// place: it can still stand where a shorter card leaves room.
+fn tucked(
+    spots: &[(Rect, &[Corner])],
+    avoid: &[Rect],
+    sizes: &[Vec2],
+    flow: Flow,
+    prefer: Option<Corner>,
+) -> Option<Placement> {
+    let (last, rest) = sizes.split_last()?;
+    if rest.is_empty() || flow != Flow::Row {
+        return None;
+    }
+    spots.iter().find_map(|&(screen, corners)| {
+        let mut pl = layout(screen, avoid, rest, corners, flow, prefer);
+        let place = pl.rects.iter().find_map(|r| {
+            let x = if pl.corner.right() {
+                r.max.x - last.x
+            } else {
+                r.min.x
+            };
+            let y = if pl.corner.bottom() {
+                r.min.y - GAP - last.y
+            } else {
+                r.max.y + GAP
+            };
+            let at = Rect::from_min_size(pos2(x, y), *last);
+            let free = |all: &[Rect]| all.iter().all(|o| !near(at, *o));
+            (screen.contains_rect(at) && free(avoid) && free(&pl.rects)).then_some(at)
+        });
+        pl.rects.push(place?);
+        pl.clear.then_some(pl)
+    })
+}
+
 /// [`layout`] over several spots (a screen and its corners), the one holding `prefer` first: the first clear
 /// placement, else the first spot's (not clear).
 pub fn place_in(
@@ -279,6 +434,9 @@ pub fn place_in(
         if first.as_ref().is_none_or(|f| i < f.0) {
             first = Some((i, pl));
         }
+    }
+    if let Some(pl) = tucked(spots, avoid, sizes, flow, prefer) {
+        return pl;
     }
     first.map_or_else(
         || layout(Rect::NOTHING, &[], sizes, &[Corner::BottomRight], flow, None),
@@ -461,75 +619,100 @@ fn pill_size(ctx: &egui::Context, title: &str, summary: &str, longest: &[String]
     )
 }
 
-impl PlayerView {
-    /// Lays out a page's dock for this frame (sizes from the fold state and last frame's heights) and keeps it in the
-    /// page's [`Dock`]; [`PlayerView::paint_dock`] draws it. `spots` are the screens and their corners, tried in turn
-    /// (the one holding last frame's corner first, so the dock doesn't hop): the first clear placement wins, else the
-    /// first spot's, faded.
-    pub(super) fn place_dock(
+impl Dock {
+    /// Lays the cards out for this frame (sizes from the fold state and last frame's heights); [`Dock::paint`] draws
+    /// them. `spots` are the screens and their corners, tried in turn (the one holding last frame's corner first, so
+    /// the dock doesn't hop): the first clear placement wins, else the first spot's, faded.
+    pub fn place(
         &mut self,
         ctx: &egui::Context,
-        st: &AppState,
+        cfg: &Config,
         page: Page,
         spots: &[(Rect, &[Corner])],
         avoid: &[Rect],
-        panels: &[Panel],
+        cards: &[Card],
         flow: Flow,
     ) {
-        let pills = self.dock_mut(page).forced_pills;
-        let sizes = self.dock_sizes(ctx, st, page, panels, pills);
-        let mut dock = std::mem::take(self.dock_mut(page));
-        let pl = place_in(spots, avoid, &sizes, flow, dock.corner);
-        dock.corner = Some(pl.corner);
-        dock.clear = pl.clear;
-        dock.avoid.clear();
-        dock.avoid.extend_from_slice(avoid);
-        dock.cards = panels
+        let pills = self.forced_pills;
+        let sizes = self.sizes(ctx, cfg, page, cards, pills);
+        let pl = place_in(spots, avoid, &sizes, flow, self.corner);
+        self.corner = Some(pl.corner);
+        self.clear = pl.clear;
+        self.avoid.clear();
+        self.avoid.extend_from_slice(avoid);
+        self.cards = cards
             .iter()
             .zip(pl.rects)
-            .map(|(p, r)| (p.id, r, !pills && is_open(&st.config, page, p.id)))
+            .map(|(c, r)| (c.id, r, !pills && is_open(cfg, page, c.id)))
             .collect();
-        *self.dock_mut(page) = dock;
     }
 
-    /// Each panel's size on a page: open (last frame's height, on its plate) or its pill; all pills with `pills`.
-    fn dock_sizes(
+    /// [`Dock::place`] in rows, with open cards that fit nowhere shown as pills.
+    pub fn place_or_fold(
         &mut self,
         ctx: &egui::Context,
-        st: &AppState,
+        cfg: &Config,
         page: Page,
-        panels: &[Panel],
-        pills: bool,
-    ) -> Vec<Vec2> {
-        let dock = std::mem::take(self.dock_mut(page));
-        let sizes = panels
-            .iter()
-            .map(|p| {
-                if !pills && is_open(&st.config, page, p.id) {
-                    let h = dock
-                        .heights
-                        .iter()
-                        .find(|(id, _)| *id == p.id)
-                        .map_or(p.size.y, |e| e.1);
-                    vec2(p.size.x, h) + Vec2::splat(2.0 * px(PLATE))
-                } else {
-                    pill_size(ctx, p.title, &(p.pill)(self), &(p.longest)(self))
-                }
-            })
-            .collect();
-        *self.dock_mut(page) = dock;
-        sizes
+        spots: &[(Rect, &[Corner])],
+        avoid: &[Rect],
+        cards: &[Card],
+    ) {
+        self.forced_pills =
+            cards.iter().any(|c| is_open(cfg, page, c.id)) && !self.fits(ctx, cfg, page, spots, avoid, cards);
+        self.place(ctx, cfg, page, spots, avoid, cards, Flow::Row);
     }
 
-    /// Draws a page's dock: open cards on a floating glass plate (the panel draws inside), folded ones as pills; a
+    /// Whether the cards, open and folded as they are kept, have a clear place.
+    pub fn fits(
+        &self,
+        ctx: &egui::Context,
+        cfg: &Config,
+        page: Page,
+        spots: &[(Rect, &[Corner])],
+        avoid: &[Rect],
+        cards: &[Card],
+    ) -> bool {
+        let open = self.sizes(ctx, cfg, page, cards, false);
+        place_in(spots, avoid, &open, Flow::Row, self.corner).clear
+    }
+
+    /// Each card's size on a page: open (last frame's height, on its plate) or its pill; all pills with `pills`.
+    fn sizes(&self, ctx: &egui::Context, cfg: &Config, page: Page, cards: &[Card], pills: bool) -> Vec<Vec2> {
+        cards
+            .iter()
+            .map(|c| {
+                if !pills && is_open(cfg, page, c.id) {
+                    let h = self
+                        .heights
+                        .iter()
+                        .find(|(id, _)| *id == c.id)
+                        .map_or(c.size.y, |e| e.1);
+                    vec2(c.size.x, h) + Vec2::splat(2.0 * px(PLATE))
+                } else {
+                    pill_size(ctx, c.title, &c.pill, &c.longest)
+                }
+            })
+            .collect()
+    }
+
+    /// Draws the cards: open cards on a floating glass plate (the panel draws inside), folded ones as pills; a
     /// fold handle on an open card under the pointer, a click on a pill opens it. Resting, the plate is see-through
     /// (the page passes behind it) and the words nearly whole; under the pointer whole; with no clear place faded out
     /// of the way, the clicks going to the page (D681, D684). The cards slide or fade to where `place_dock` put them
     /// (D682).
-    pub(super) fn paint_dock(&mut self, ui: &Ui, st: &mut AppState, page: Page, panels: &[Panel]) {
+    /// `pop`: the open size card, which the cards step aside for. `owner` draws what's in them.
+    pub fn paint(
+        &mut self,
+        ui: &Ui,
+        page: Page,
+        cards: &[Card],
+        pop: Rect,
+        owner: &mut impl Owner,
+    ) -> Painted {
+        let mut out = Painted::default();
         let ctx = ui.ctx().clone();
         let th = t();
-        let mut dock = std::mem::take(self.dock_mut(page));
+        let dock = self;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let fresh = dock.shown.is_empty();
         let mut moving = dock.step(dt);
@@ -550,14 +733,8 @@ impl PlayerView {
         let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
         let plate_a = dock.vis * lerp(FADED, lerp(rest, 1.0, solid), shown);
         let ink_a = dock.vis * lerp(FADED, lerp(REST_INK, 1.0, solid), shown);
-        self.hw_score_rect = Rect::NOTHING;
         let drawn: Vec<Rect> = dock.rects().collect();
-        let pop = if self.size_pop {
-            self.size_pop_rect
-        } else {
-            Rect::NOTHING
-        };
-        for ((p, &(id, _, open)), r) in panels.iter().zip(&dock.cards.clone()).zip(drawn) {
+        for ((p, &(id, _, open)), r) in cards.iter().zip(&dock.cards.clone()).zip(drawn) {
             // (a card the size card lands on steps aside while it's open: its words stuck out round the size card's
             // edges, QA P57.28)
             if pop.is_positive() && pop.expand(px(6.0)).intersects(r) {
@@ -593,17 +770,12 @@ impl PlayerView {
             }
             let child = layer("ink", ink_a);
             let painter = child.painter().clone();
-            // on a streak the score's whole plate is the molten card (P62.8)
-            self.melt_dock = (id == "score").then_some((r, page == Page::Highway));
             if open {
                 let inner = r.shrink(px(PLATE));
-                let h = (p.draw)(self, &child, st, inner);
+                let h = owner.open(id, &child, r, inner);
                 match dock.heights.iter_mut().find(|e| e.0 == id) {
                     Some(e) => e.1 = h,
                     None => dock.heights.push((id, h)),
-                }
-                if id == "score" {
-                    self.hw_score_rect = Rect::from_min_size(inner.min, vec2(inner.width(), h));
                 }
                 if !live || !mouse.is_some_and(|m| r.contains(m)) {
                     continue;
@@ -615,28 +787,25 @@ impl PlayerView {
                 icons::icon(&painter, Icon::Up, fold.center(), 9.0, th.base);
                 if fresp.hovered() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    self.tip = Some((
+                    out.tip = Some((
                         Tip::new(format!("Fold the {} away", p.title.to_lowercase())),
                         pos2(fold.center().x, fold.max.y + px(6.0)),
                         Align2::CENTER_TOP,
                     ));
                 }
                 if fresp.clicked() {
-                    set_open(&mut st.config, page, id, false);
+                    out.set = Some((id, false));
                 }
             } else {
                 let _steady = text::steady();
                 let cy = r.center().y;
-                let summary = (p.pill)(self);
+                let summary = p.pill.as_str();
                 let tw = text::width(&ctx, &p.title.to_uppercase(), Style::caps(11.0, th.caption));
                 let x = r.min.x + px(16.0) + tw + px(10.0);
-                let mut ink = [th.caption, th.text, if hovered { th.text } else { th.caption }];
-                if id == "score" {
-                    let sw = text::width(&ctx, &summary, Style::new(13.0, 700, th.text));
-                    let glass = layer("melt", dock.vis * lerp(FADED, 1.0, shown));
-                    let words = x + sw - r.min.x;
-                    ink = self.melt_strip(glass.painter(), r, 22.0, words, qrs_ui::molten::Kind::Dock, ink);
-                }
+                let ink = [th.caption, th.text, if hovered { th.text } else { th.caption }];
+                let sw = text::width(&ctx, summary, Style::new(13.0, 700, th.text));
+                let glass = layer("melt", dock.vis * lerp(FADED, 1.0, shown));
+                let ink = owner.pill(id, &glass, r, x + sw - r.min.x, ink);
                 caps_in(
                     &painter,
                     &p.title.to_uppercase(),
@@ -649,7 +818,7 @@ impl PlayerView {
                 if !summary.is_empty() {
                     txt(
                         &painter,
-                        &summary,
+                        summary,
                         pos2(x, cy),
                         13.0,
                         ink[1],
@@ -661,8 +830,10 @@ impl PlayerView {
                 icons::icon(&painter, Icon::Down, pos2(r.max.x - px(20.0), cy), 12.0, ink[2]);
                 if hovered {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    self.tip = Some((
-                        Tip::new(if dock.forced_pills {
+                    out.tip = Some((
+                        Tip::new(if dock.forced_pills && page == Page::Second {
+                            format!("No room to open the {} here", p.title.to_lowercase())
+                        } else if dock.forced_pills {
                             format!(
                                 "No room to open the {} here without covering the row being played",
                                 p.title.to_lowercase()
@@ -682,12 +853,114 @@ impl PlayerView {
                     ));
                 }
                 if resp.is_some_and(|r| r.clicked()) {
-                    set_open(&mut st.config, page, id, true);
+                    out.set = Some((id, true));
                 }
             }
         }
+        out
+    }
+}
+
+/// Where the cards may stand over a tab in `well`: from the bottom corners, then the top ones under the toolbar's
+/// `plate`.
+pub fn tab_spots(well: Rect, plate: Option<Rect>) -> [(Rect, &'static [Corner]); 2] {
+    let screen = well.shrink2(vec2(px(14.0), px(14.0)));
+    let under = plate.map_or(screen, |p| {
+        Rect::from_min_max(pos2(screen.min.x, p.max.y + px(GAP)), screen.max)
+    });
+    [
+        (screen, &[Corner::BottomRight, Corner::BottomLeft]),
+        (under, &[Corner::TopRight, Corner::TopLeft]),
+    ]
+}
+
+/// Where the cards may stand over a highway filling `well`: along the top, under the toolbar.
+pub fn hw_spots(well: Rect) -> [(Rect, &'static [Corner]); 1] {
+    let screen = Rect::from_min_max(
+        pos2(well.min.x + px(16.0), well.min.y + px(12.0 + 36.0 + 10.0)),
+        pos2(well.max.x - px(16.0), well.max.y - px(16.0)),
+    );
+    [(screen, &[Corner::TopRight])]
+}
+
+impl PlayerView {
+    fn dock_cards(&self, panels: &[Panel]) -> Vec<Card> {
+        panels
+            .iter()
+            .map(|p| Card {
+                id: p.id,
+                title: p.title,
+                size: p.size,
+                pill: (p.pill)(self),
+                longest: (p.longest)(self),
+            })
+            .collect()
+    }
+
+    /// Draws a page's dock ([`Dock::paint`]) with its panels.
+    pub(super) fn paint_dock(&mut self, ui: &Ui, st: &mut AppState, page: Page, panels: &[Panel]) {
+        let cards = self.dock_cards(panels);
+        let mut dock = std::mem::take(self.dock_mut(page));
+        self.hw_score_rect = Rect::NOTHING;
+        let pop = if self.size_pop {
+            self.size_pop_rect
+        } else {
+            Rect::NOTHING
+        };
+        let mut first = First {
+            v: self,
+            st,
+            page,
+            panels,
+        };
+        let out = dock.paint(ui, page, &cards, pop, &mut first);
         self.melt_dock = None;
         *self.dock_mut(page) = dock;
+        if out.tip.is_some() {
+            self.tip = out.tip;
+        }
+        if let Some((id, open)) = out.set {
+            set_open(&mut st.config, page, id, open);
+            if open {
+                self.make_room(ui.ctx(), st, page, id, &cards);
+            }
+        }
+    }
+
+    /// A panel was just opened: when there's no room for it beside the other open ones they fold, as in Player 2's
+    /// window. (With no room for it alone either, they stay as they were.)
+    fn make_room(&self, ctx: &egui::Context, st: &mut AppState, page: Page, id: &str, cards: &[Card]) {
+        let fits = |cfg: &Config| {
+            let dock = self.dock(page);
+            if page == Page::Highway {
+                dock.fits(ctx, cfg, page, &hw_spots(self.well), &self.highway.lanes, cards)
+            } else {
+                let spots = tab_spots(self.well, self.tab.plate);
+                dock.fits(ctx, cfg, page, &spots, &self.rows_read(), cards)
+            }
+        };
+        if fits(&st.config) {
+            return;
+        }
+        let others: Vec<&str> = cards
+            .iter()
+            .map(|c| c.id)
+            .filter(|c| *c != id && is_open(&st.config, page, c))
+            .collect();
+        for c in &others {
+            set_open(&mut st.config, page, c, false);
+        }
+        if !fits(&st.config) {
+            for c in &others {
+                set_open(&mut st.config, page, c, true);
+            }
+        }
+    }
+
+    /// The cursor's row and the next, which the full-screen tab's cards keep off.
+    fn rows_read(&self) -> Vec<Rect> {
+        let (cur, next) = self.tab.cur_rows;
+        [cur, next].into_iter().filter(|r| r.is_positive()).collect()
     }
 
     /// The full-screen tab's dock (P54.33; P54.44, D681-D685, revising D562's band): the cards float over the tab,
@@ -703,41 +976,25 @@ impl PlayerView {
         well: Rect,
         panels: &[Panel],
     ) {
-        let screen = well.shrink2(vec2(px(14.0), px(14.0)));
-        let (cur, next) = self.tab.cur_rows;
-        let avoid: Vec<Rect> = [cur, next].into_iter().filter(|r| r.is_positive()).collect();
-        // (the top corners start under the toolbar's plate)
-        let under = self.tab.plate.map_or(screen, |p| {
-            Rect::from_min_max(pos2(screen.min.x, p.max.y + px(GAP)), screen.max)
-        });
-        let spots: [(Rect, &[Corner]); 2] = [
-            (screen, &[Corner::BottomRight, Corner::BottomLeft]),
-            (under, &[Corner::TopRight, Corner::TopLeft]),
-        ];
-        let prefer = self.dock_tab.corner;
-        let open = self.dock_sizes(ctx, st, Page::Tab, panels, false);
-        let pills = !place_in(&spots, &avoid, &open, Flow::Row, prefer).clear
-            && panels.iter().any(|p| is_open(&st.config, Page::Tab, p.id));
-        self.dock_tab.forced_pills = pills;
-        self.place_dock(ctx, st, Page::Tab, &spots, &avoid, panels, Flow::Row);
+        let avoid = self.rows_read();
+        let spots = tab_spots(well, self.tab.plate);
+        let cards = self.dock_cards(panels);
+        self.dock_tab
+            .place_or_fold(ctx, &st.config, Page::Tab, &spots, &avoid, &cards);
     }
 
     /// The RS Highway full screen's dock (P54.33, D517): along the top under the toolbar, the score at the right where
     /// P47.1 put it and the others to its left, then under it; clear of the highway's lanes (`Highway::lanes`), else
     /// faded until the pointer comes over. The lyric band then takes what's left of the top (`hw_lyric_room`).
     pub(super) fn place_hw_dock(&mut self, ctx: &egui::Context, st: &AppState, well: Rect, panels: &[Panel]) {
-        let screen = Rect::from_min_max(
-            pos2(well.min.x + px(16.0), well.min.y + px(12.0 + 36.0 + 10.0)),
-            pos2(well.max.x - px(16.0), well.max.y - px(16.0)),
-        );
-        let lanes = self.highway.lanes.clone();
-        self.place_dock(
+        let cards = self.dock_cards(panels);
+        self.dock_hw.place(
             ctx,
-            st,
+            &st.config,
             Page::Highway,
-            &[(screen, &[Corner::TopRight])],
-            &lanes,
-            panels,
+            &hw_spots(well),
+            &self.highway.lanes,
+            &cards,
             Flow::Row,
         );
     }
@@ -746,6 +1003,7 @@ impl PlayerView {
         match page {
             Page::Tab => &mut self.dock_tab,
             Page::Highway => &mut self.dock_hw,
+            Page::Second => unreachable!("Player 2 keeps their own dock"),
         }
     }
 
@@ -753,11 +1011,12 @@ impl PlayerView {
         match page {
             Page::Tab => &self.dock_tab,
             Page::Highway => &self.dock_hw,
+            Page::Second => unreachable!("Player 2 keeps their own dock"),
         }
     }
 
     /// The panels a full screen shows, in order (the first nearest its corner): the score, the Shapes panel
-    /// (P54.30), the Teacher (P54.28: the song's level and the practice keys, `teacher.rs`).
+    /// (P54.30), the Teacher (P54.28: the song's level and the practice keys, `teacher.rs`), the song's parts.
     pub(super) fn dock_panels(&self, _page: Page) -> Vec<Panel> {
         let mut panels = vec![
             Panel {
@@ -784,10 +1043,36 @@ impl PlayerView {
                 pill: super::teacher::dock_pill,
                 longest: |_| vec!["100%".to_string()],
             },
+            Panel {
+                id: PART,
+                title: "Part",
+                size: part_size(self.entry.arrangements.len()),
+                draw: |v, ui, _, r| v.draw_part_panel(ui, r),
+                pill: |v| v.part_label(&v.part_key),
+                longest: |v| v.part_labels(),
+            },
         ];
         // (off until asked for: Settings › Experimental, D1097)
         panels.retain(|p| self.teacher_on || p.id != super::teacher::DOCK_ID);
         panels
+    }
+
+    fn draw_part_panel(&mut self, ui: &Ui, r: Rect) -> f32 {
+        let parts = self.part_labels();
+        let at = self
+            .entry
+            .arrangements
+            .iter()
+            .position(|a| a.key == self.part_key);
+        let at = at.unwrap_or(0);
+        let tuning = super::tuning_words(&self.chart.arr);
+        // (the number keys 1 to 6 pick a part here)
+        if let Some(i) = part_keys(ui, r, "p1_part", (&parts, at, 6), (&tuning, self.now()))
+            && i != at
+        {
+            self.acts.push(format!("partn:{i}"));
+        }
+        part_size(parts.len()).y
     }
 
     /// Before a full screen's dock is laid out: what its panels need worked out with the state at hand.
@@ -1000,6 +1285,20 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_last_card_tucks_in_under_a_short_one_when_the_row_is_full() {
+        let screen = Rect::from_min_size(pos2(16.0, 58.0), vec2(700.0, 400.0));
+        let sizes = [vec2(340.0, 170.0), vec2(300.0, 250.0), vec2(150.0, PILL_H)];
+        let lanes = [Rect::from_min_size(pos2(300.0, 330.0), vec2(300.0, 300.0))];
+        let pl = place_in(&[(screen, &[Corner::TopRight])], &lanes, &sizes, Flow::Row, None);
+        assert!(pl.clear);
+        assert_eq!(
+            pl.rects[2].right_top(),
+            pl.rects[0].right_bottom() + vec2(0.0, GAP)
+        );
+        assert!(!overlap(pl.rects[2], pl.rects[1]) && !overlap(pl.rects[2], lanes[0]));
     }
 
     #[test]

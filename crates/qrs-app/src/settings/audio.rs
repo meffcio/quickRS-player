@@ -105,6 +105,15 @@ fn out_note(d: &qrs_audio::backend::DeviceInfo) -> String {
     }
 }
 
+/// The chosen device's row: by its id, else by its name (two cables of one name are told apart, a replugged one found).
+fn chosen_row(rows: &[Row], p: &DevicePref) -> Option<usize> {
+    let find = |same: &dyn Fn(&DevicePref) -> bool| {
+        rows.iter()
+            .position(|row| matches!(&row.choice, Choice::Device(d) if d.backend == p.backend && same(d)))
+    };
+    find(&|d| d.id == p.id).or_else(|| find(&|d| d.name == p.name))
+}
+
 /// Automatic, the inputs best first (no test devices; virtual ones only when chosen), a chosen device that isn't
 /// connected, and no input. Returns the rows and the current one.
 pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option<usize>) {
@@ -149,10 +158,7 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
         _ => None,
     };
     if let Some(p) = &chosen {
-        current = rows.iter().position(|row| match &row.choice {
-            Choice::Device(d) => d.backend == p.backend && (d.id == p.id || d.name == p.name),
-            _ => false,
-        });
+        current = chosen_row(&rows, p);
         if current.is_none() {
             rows.push(Row {
                 label: p.name.clone(),
@@ -227,10 +233,7 @@ pub(super) fn output_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Optio
         _ => None,
     };
     if let Some(p) = &chosen {
-        current = rows.iter().position(|row| match &row.choice {
-            Choice::Device(d) => d.backend == p.backend && (d.id == p.id || d.name == p.name),
-            _ => false,
-        });
+        current = chosen_row(&rows, p);
         if current.is_none() {
             rows.push(Row {
                 label: p.name.clone(),
@@ -280,12 +283,7 @@ pub(super) fn rows_all(audio: &Audio, prefs: &AudioPrefs, input: bool) -> (Vec<R
             });
         }
     }
-    let mut current = chosen.as_ref().and_then(|p| {
-        rows.iter().position(|row| match &row.choice {
-            Choice::Device(d) => d.backend == p.backend && (d.id == p.id || d.name == p.name),
-            _ => false,
-        })
-    });
+    let mut current = chosen.as_ref().and_then(|p| chosen_row(&rows, p));
     if let Some(p) = &chosen
         && current.is_none()
     {
@@ -1975,6 +1973,22 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_cables_of_one_name_are_told_apart() {
+        let cable = |id: &str| DevicePref {
+            backend: Backend::Wasapi,
+            id: id.into(),
+            name: "Real Tone Cable".into(),
+        };
+        let rows = ["a", "b"].map(|id| Row {
+            label: String::new(),
+            note: String::new(),
+            choice: Choice::Device(cable(id)),
+        });
+        assert_eq!(chosen_row(&rows, &cable("b")), Some(1));
+        assert_eq!(chosen_row(&rows, &cable("replugged")), Some(0));
+    }
 
     #[test]
     fn the_input_heading_names_what_is_listened_to() {

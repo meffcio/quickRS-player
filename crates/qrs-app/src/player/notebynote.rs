@@ -74,6 +74,7 @@ impl PlayerView {
             if self.started_playing() {
                 self.run_scored = false;
             }
+            self.second_not_whole(true);
             if self.has_input() {
                 self.say(
                     "Note by note: ",

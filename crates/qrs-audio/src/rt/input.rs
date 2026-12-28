@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::onset::{Onset, OnsetDetector};
+use super::second::SecondInput;
 use super::{
     Fader, InCmd, LinearResampler, MAX_IN_CHANNELS, PEAK_HOLD, PEAK_RELEASE_DB, PeakMeter, Ramp, RiffAt,
     Shared, ToneFade, ToneProcessor, Trash, discard,
@@ -62,6 +63,8 @@ pub struct InputSide {
     trash: rtrb::Producer<Trash>,
     onsets: rtrb::Producer<Onset>,
     sink: MonitorSink,
+    /// The second player's guitar, when it's on this interface.
+    second: Option<Box<SecondInput>>,
     channel: i32,
     /// The channel before the last change, faded out over `CHANNEL_FADE` (`ch_fade` frames to go).
     old_channel: i32,
@@ -164,6 +167,7 @@ impl InputSide {
             trash,
             onsets,
             sink,
+            second: None,
             channel: cfg.channel,
             old_channel: cfg.channel,
             ch_fade: 0,
@@ -217,6 +221,11 @@ impl InputSide {
     fn apply_commands(&mut self) {
         while let Ok(cmd) = self.commands.pop() {
             match cmd {
+                InCmd::SecondInput(second) => {
+                    if let Some(old) = self.second.replace(second) {
+                        discard(&mut self.trash, Trash::SecondInput(old));
+                    }
+                }
                 InCmd::Channel(c) => {
                     if c != self.channel {
                         self.old_channel = self.channel;
@@ -544,6 +553,14 @@ impl InputSide {
             });
         });
 
+        if let Some(second) = &mut self.second {
+            if second.fits(pick, channels, frames) {
+                second.process(&data[..frames * channels], channels, base_ns, clock);
+            } else if let Some(gone) = self.second.take() {
+                discard(&mut self.trash, Trash::SecondInput(gone));
+            }
+        }
+
         // the guitar to hear
         let mut out_len = 0;
         self.turn_riff(pluck, secs);
@@ -683,7 +700,7 @@ impl InputSide {
 
 /// An input sample that can be worked with: finite (else silence), and not so big that sums overflow.
 #[inline]
-fn clean(s: f32) -> f32 {
+pub(super) fn clean(s: f32) -> f32 {
     if s.is_finite() { s.clamp(-32.0, 32.0) } else { 0.0 }
 }
 

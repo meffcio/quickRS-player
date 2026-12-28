@@ -2816,7 +2816,7 @@ fn fit_on(at: Pos2, size: Vec2, work: Rect) -> Pos2 {
 /// The work area (the screen less the taskbar) of the screen at `at`, in the system's points; `ppp` the screen's
 /// pixels a system point.
 #[cfg(windows)]
-fn work_area(at: Pos2, ppp: f32) -> Option<Rect> {
+pub(crate) fn work_area(at: Pos2, ppp: f32) -> Option<Rect> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -2842,7 +2842,7 @@ fn work_area(at: Pos2, ppp: f32) -> Option<Rect> {
 }
 
 #[cfg(not(windows))]
-fn work_area(_at: Pos2, _ppp: f32) -> Option<Rect> {
+pub(crate) fn work_area(_at: Pos2, _ppp: f32) -> Option<Rect> {
     None
 }
 

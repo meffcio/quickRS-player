@@ -123,6 +123,7 @@ impl Cache {
     }
 }
 
+/// The textures of one scale and theme.
 struct Kit {
     patches: Cache,
     small: Cache,
@@ -136,17 +137,17 @@ struct Kit {
     last_pass: u64,
 }
 
+/// A kit for every scale there's a window at: the second player's window has its own, and with one kit for both each
+/// would throw the other's textures away, every frame.
+#[derive(Default)]
+struct Kits {
+    kits: Vec<Kit>,
+    /// The windows drawn, and their scales.
+    windows: Vec<(egui::ViewportId, f32)>,
+}
+
 thread_local! {
-    static KIT: RefCell<Kit> = RefCell::new(Kit {
-        patches: Cache::new(128 << 20, 4000),
-        small: Cache::new(256 << 20, 900),
-        bodies: Cache::new(64 << 20, 200),
-        faces: Cache::new(128 << 20, 4000),
-        theme_gen: usize::MAX,
-        ppp: 0.0,
-        frame: 0,
-        last_pass: u64::MAX,
-    });
+    static KITS: RefCell<Kits> = RefCell::new(Kits::default());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,9 +167,9 @@ pub fn texture(
     make: impl FnOnce() -> Image,
 ) -> (egui::TextureId, [usize; 2]) {
     let at = std::panic::Location::caller();
-    KIT.with(|k| {
+    KITS.with(|k| {
         let mut k = k.borrow_mut();
-        k.fit(ctx);
+        let k = k.fit(ctx);
         let frame = k.frame;
         k.store(store).get_or(ctx, here(key), frame, at, make)
     })
@@ -176,9 +177,9 @@ pub fn texture(
 
 /// Whether `texture` has `key` now, and wouldn't make it.
 pub fn has(ctx: &egui::Context, store: Store, key: u64) -> bool {
-    KIT.with(|k| {
+    KITS.with(|k| {
         let mut k = k.borrow_mut();
-        k.fit(ctx);
+        let k = k.fit(ctx);
         k.store(store).map.contains_key(&here(key))
     })
 }
@@ -192,10 +193,68 @@ fn here(key: u64) -> u64 {
     }
 }
 
+fn same(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+impl Kits {
+    /// The kit of this window's scale. This frame counted, and everything made for a theme or a scale no window has
+    /// now gone.
+    fn fit(&mut self, ctx: &egui::Context) -> &mut Kit {
+        let (window, ppp) = (ctx.viewport_id(), ctx.pixels_per_point());
+        let mut gone = false;
+        match self.windows.iter_mut().find(|w| w.0 == window) {
+            Some(w) if same(w.1, ppp) => {}
+            Some(w) => {
+                w.1 = ppp;
+                gone = true;
+            }
+            None => self.windows.push((window, ppp)),
+        }
+        let i = self.kits.iter().position(|k| same(k.ppp, ppp));
+        let pass = ctx.cumulative_pass_nr();
+        // (a window that closed: looked for once a frame)
+        if self.windows.len() > 1 && i.is_none_or(|i| self.kits[i].last_pass != pass) {
+            let n = self.windows.len();
+            ctx.input(|i| {
+                self.windows
+                    .retain(|w| w.0 == window || i.raw.viewports.contains_key(&w.0));
+            });
+            gone |= self.windows.len() < n;
+        }
+        if gone {
+            let windows = &self.windows;
+            self.kits.retain(|k| windows.iter().any(|w| same(w.1, k.ppp)));
+        }
+        let i = self
+            .kits
+            .iter()
+            .position(|k| same(k.ppp, ppp))
+            .unwrap_or_else(|| {
+                self.kits.push(Kit::new(ppp));
+                self.kits.len() - 1
+            });
+        let kit = &mut self.kits[i];
+        kit.fit(pass);
+        kit
+    }
+}
+
 impl Kit {
-    /// This frame counted, and everything made for another scale or theme gone.
-    fn fit(&mut self, ctx: &egui::Context) {
-        let (ppp, pass) = (ctx.pixels_per_point(), ctx.cumulative_pass_nr());
+    fn new(ppp: f32) -> Kit {
+        Kit {
+            patches: Cache::new(128 << 20, 4000),
+            small: Cache::new(256 << 20, 900),
+            bodies: Cache::new(64 << 20, 200),
+            faces: Cache::new(128 << 20, 4000),
+            theme_gen: usize::MAX,
+            ppp,
+            frame: 0,
+            last_pass: u64::MAX,
+        }
+    }
+
+    fn fit(&mut self, pass: u64) {
         if self.last_pass != pass {
             self.last_pass = pass;
             self.frame += 1;
@@ -206,13 +265,6 @@ impl Kit {
             self.theme_gen = tg;
             self.patches.clear();
             self.small.clear();
-            self.faces.clear();
-        }
-        if (self.ppp - ppp).abs() > 1e-4 {
-            self.ppp = ppp;
-            self.patches.clear();
-            self.small.clear();
-            self.bodies.clear();
             self.faces.clear();
         }
     }
@@ -1715,5 +1767,53 @@ mod tests {
             assert_eq!(dot_kind(k, false), "hit", "{k} off");
             assert_eq!(dot_kind(k, true), k);
         }
+    }
+
+    /// Two windows of different scales each keep their textures; a scale no window has any more doesn't.
+    #[test]
+    fn windows_of_two_scales_keep_their_own_textures() {
+        let ctx = egui::Context::default();
+        let second = egui::ViewportId::from_hash_of("second");
+        let made = std::cell::Cell::new(0);
+        // the textures made by a frame of a window
+        let frame = |window: egui::ViewportId, ppp: f32, open: &[egui::ViewportId]| {
+            made.set(0);
+            let mut viewports = egui::ViewportIdMap::default();
+            for w in open {
+                viewports.insert(*w, egui::ViewportInfo::default());
+            }
+            viewports.insert(
+                window,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(ppp),
+                    ..Default::default()
+                },
+            );
+            let input = egui::RawInput {
+                viewport_id: window,
+                viewports,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                texture(ui.ctx(), Store::Small, 77, || {
+                    made.set(made.get() + 1);
+                    Image::new(2, 2)
+                });
+            });
+            out.textures_delta.clear();
+            made.get()
+        };
+        let root = egui::ViewportId::ROOT;
+        let both = [root, second];
+        assert_eq!((frame(root, 1.0, &both), frame(second, 1.5, &both)), (1, 1));
+        for _ in 0..3 {
+            assert_eq!((frame(root, 1.0, &both), frame(second, 1.5, &both)), (0, 0));
+        }
+        // the main window resized: only its own are made again, and the old scale's let go
+        assert_eq!((frame(root, 1.2, &both), frame(second, 1.5, &both)), (1, 0));
+        assert_eq!(KITS.with_borrow(|k| k.kits.len()), 2);
+        // the second closed
+        frame(root, 1.2, &[root]);
+        assert_eq!(KITS.with_borrow(|k| k.kits.len()), 1);
     }
 }

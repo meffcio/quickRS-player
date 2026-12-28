@@ -24,7 +24,18 @@ pub struct Config {
     /// Why config.json couldn't be read at start (locked by a sync or antivirus tool): while set, `save` refuses,
     /// so the defaults never replace the owner's settings on disk (P54.1).
     pub unreadable: Option<String>,
+    /// The second player's rig, room and volume stand in for the first's (`SECOND`): on only while the second player's
+    /// amp room is at work, so it is the same room for both.
+    pub second: bool,
 }
+
+/// The keys each player has their own of: the first player's, and the second's.
+pub const SECOND: [(&str, &str); 4] = [
+    ("tone_board", "player2_board"),
+    ("tone_board_level_app", "player2_board_level_app"),
+    ("room", "player2_room"),
+    ("guitar_volume", "player2_volume"),
+];
 
 impl Config {
     /// Read config.json (a missing or broken file reads as empty; a broken one is kept as config.json.bad; one
@@ -41,6 +52,7 @@ impl Config {
             path,
             doc,
             unreadable,
+            second: false,
         }
     }
 
@@ -98,33 +110,40 @@ impl Config {
         self.set(CONFIG_VERSION_KEY, to.max(self.schema_version()));
     }
 
+    /// The key a value is kept under, for the player whose settings are asked for.
+    fn key<'a>(&self, key: &'a str) -> &'a str {
+        if !self.second {
+            return key;
+        }
+        SECOND.iter().find(|k| k.0 == key).map_or(key, |k| k.1)
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.doc.get(key)
+        self.doc.get(self.key(key))
     }
 
     pub fn set(&mut self, key: &str, v: impl Into<Value>) {
-        self.doc.insert(key.to_string(), v.into());
+        self.doc.insert(self.key(key).to_string(), v.into());
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        self.doc.shift_remove(key)
+        self.doc.shift_remove(self.key(key))
     }
 
     pub fn bool(&self, key: &str, default: bool) -> bool {
-        self.doc.get(key).and_then(Value::as_bool).unwrap_or(default)
+        self.get(key).and_then(Value::as_bool).unwrap_or(default)
     }
 
     pub fn f64(&self, key: &str, default: f64) -> f64 {
-        self.doc.get(key).and_then(Value::as_f64).unwrap_or(default)
+        self.get(key).and_then(Value::as_f64).unwrap_or(default)
     }
 
     pub fn i64(&self, key: &str, default: i64) -> i64 {
-        self.doc.get(key).and_then(Value::as_i64).unwrap_or(default)
+        self.get(key).and_then(Value::as_i64).unwrap_or(default)
     }
 
     pub fn str(&self, key: &str, default: &str) -> String {
-        self.doc
-            .get(key)
+        self.get(key)
             .and_then(Value::as_str)
             .unwrap_or(default)
             .to_string()
@@ -507,6 +526,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_second_players_keys_stand_in_only_while_theirs_are_asked_for() {
+        let mut c = Config::default();
+        c.set("tone_board", "one");
+        c.second = true;
+        assert!(c.get("tone_board").is_none());
+        c.set("tone_board", "two");
+        c.set("theme", "dark");
+        assert_eq!(c.str("tone_board", ""), "two");
+        c.second = false;
+        assert_eq!(c.str("tone_board", ""), "one");
+        assert_eq!(c.str("player2_board", ""), "two");
+        assert_eq!(c.str("theme", ""), "dark", "every other key is both players'");
+    }
+
+    #[test]
     fn migration_steps_run_once_in_order_and_unknown_keys_stay() {
         fn one(c: &mut Config) {
             c.set("order", format!("{}1", c.str("order", "")));
@@ -626,6 +660,7 @@ mod tests {
             path: PathBuf::from("/Volumes/USB/quickRS/quickRS Data/config.json"),
             doc: serde_json::from_str(r#"{"library_dirs": ["../Songs", "./more"]}"#).unwrap(),
             unreadable: None,
+            second: false,
         };
         assert_eq!(
             portable.library_dirs(),

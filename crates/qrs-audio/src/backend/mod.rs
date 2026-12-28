@@ -22,8 +22,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::rt::Duplex;
-use crate::rt::input::InputSide;
 use crate::rt::output::OutputSide;
+use crate::rt::second::CaptureSide;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Backend {
@@ -184,7 +184,7 @@ impl Failure {
     }
 }
 
-pub type MakeInput<'a> = &'a mut dyn FnMut(&StreamInfo) -> InputSide;
+pub type MakeInput<'a> = &'a mut dyn FnMut(&StreamInfo) -> CaptureSide;
 pub type MakeOutput<'a> = &'a mut dyn FnMut(&StreamInfo) -> OutputSide;
 pub type MakeDuplex<'a> = &'a mut dyn FnMut(&StreamInfo, &StreamInfo) -> Duplex;
 

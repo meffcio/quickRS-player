@@ -516,6 +516,7 @@ impl PlayerView {
         self.seek_lead_in(a);
         self.count_in();
         self.run_scored = false;
+        self.second_not_whole(false);
         true
     }
 

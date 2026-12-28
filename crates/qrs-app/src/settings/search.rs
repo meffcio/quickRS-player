@@ -63,6 +63,7 @@ impl Entry {
     }
 }
 
+const TWO: &str = crate::duet::PAGE;
 const WIDGET: &str = "Turn on quickRS Widget first";
 const KEYS: &str = "Shows when there are keys to set";
 const PRACTICE: &str = "Song screen \u{203a} Controls \u{203a} Practice";
@@ -588,8 +589,59 @@ pub(super) const ENTRIES: &[Entry] = &[
     ),
     e(
         "experimental",
+        "toggle:player2_on",
+        "Two players",
+        "experimental, player 2, second guitar, duet, multiplayer, together, friend",
+    ),
+    e(
+        "experimental",
         "reset",
         "Reset Experimental to defaults",
+        "start over, restore, undo",
+    ),
+    // Two players (found only while they're on)
+    e(
+        TWO,
+        "p2input",
+        "Player 2's guitar",
+        "second input, second cable, channel, interface, player two",
+    ),
+    e(TWO, "p2hear", "Hear their guitar", "mute player 2, second guitar"),
+    e(
+        TWO,
+        "slider:p2vol",
+        "Their volume",
+        "player 2 volume, louder, quieter",
+    ),
+    e(
+        TWO,
+        "p2tone",
+        "Player 2's sound",
+        "tone, clean, crunch, lead, rig, amp",
+    ),
+    e(TWO, "p2room", "Open Player 2's amp room", "rig, pedals, gear"),
+    e(
+        TWO,
+        "p2layout",
+        "Screen in a duet",
+        "two windows, stacked, side by side, split screen, layout",
+    ),
+    e(
+        TWO,
+        "slider:pan",
+        "Player 1, left to right",
+        "pan, stereo, balance",
+    ),
+    e(
+        TWO,
+        "slider:p2pan",
+        "Player 2, left to right",
+        "pan, stereo, balance",
+    ),
+    e(
+        TWO,
+        "reset",
+        "Reset Two players to defaults",
         "start over, restore, undo",
     ),
     // the song screen's Controls
@@ -677,7 +729,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         "",
         VIEW,
         "Note size on the highway",
-        "bigger notes, smaller notes, zoom, far away, size, note size, highway size",
+        "bigger notes, smaller notes, zoom, far away, size, note size, highway size, highway settings",
     ),
     e(
         "",
@@ -827,6 +879,10 @@ fn value(st: &AppState, song_open: bool, e: &Entry) -> String {
         "toggle:note_widget_heat" => on("note_widget_heat", crate::notewidget::HEAT_DEFAULT),
         "toggle:exp_levels" => on(crate::experimental::LEVELS, false),
         "toggle:exp_teacher" => on(crate::experimental::TEACHER, false),
+        "toggle:player2_on" => on(crate::duet::ON_KEY, false),
+        "p2hear" => if crate::duet::amp_now(st).on { "On" } else { "Off" }.into(),
+        "slider:p2vol" => crate::volume::pct(crate::duet::volume(cfg)),
+        "p2layout" => crate::duet::Layout::load(cfg).label().into(),
         "toggle:select_preview" => on("select_preview", true),
         "searchdlc" => if cfg.search_dlc() { "On" } else { "Off" }.into(),
         "toggle:update_check" => on(crate::update::KEY_CHECK, true),
@@ -859,6 +915,8 @@ pub(super) struct Search {
     reveal: bool,
     /// `find` of `query`, worked out when it changes (not every frame).
     pub(super) hits: Vec<usize>,
+    /// Two players are on: their page is searched too.
+    pub(super) two: bool,
     /// The chosen result's place as drawn.
     at_rect: Option<Rect>,
 }
@@ -870,13 +928,17 @@ impl Search {
     }
 
     pub fn close(&mut self) {
-        *self = Search::default();
+        *self = Search {
+            two: self.two,
+            ..Default::default()
+        };
     }
 
     pub fn set(&mut self, query: String) {
         if query != self.query {
             self.query = query;
             self.hits = find(&self.query);
+            self.hits.retain(|&i| self.two || ENTRIES[i].page != TWO);
             self.at = 0;
             self.ringed = false;
             self.reveal = true;
@@ -1090,7 +1152,7 @@ impl SettingsView {
                     Style::new(15.0, 700, th.text),
                     Some(w),
                 );
-                let place = match nav::pages().iter().find(|p| p.0 == entry.page) {
+                let place = match nav::shown(true).iter().find(|p| p.0 == entry.page) {
                     Some(page) => page.1,
                     None => entry.key,
                 };

@@ -375,7 +375,7 @@ impl SettingsView {
         }
         text::draw(
             &p,
-            "Highway note size is set in a song: Highway size.",
+            "Highway note size is set in a song: Highway settings.",
             pos2(x, y3 + px(12.0)),
             Align2::LEFT_TOP,
             Style::new(12.0, 500, th.caption),
@@ -542,7 +542,7 @@ impl SettingsView {
         let p = ui.painter().clone();
         let pad = px(22.0);
         let row = Self::h_switch("md", true);
-        let h = 2.0 * pad + Self::h_heading(ui.ctx()) + 2.0 * row + px(10.0);
+        let h = 2.0 * pad + Self::h_heading(ui.ctx()) + 3.0 * row + 2.0 * px(10.0);
         let card = Rect::from_min_size(body.min, vec2(body.width(), h));
         paint::card(&p, card, 24.0, false);
         let (x, w) = (card.min.x + pad, card.width() - 2.0 * pad);
@@ -559,6 +559,12 @@ impl SettingsView {
                 "each phrase's level and what's next, beside the tab and in full screen",
                 exp::teacher(&st.config),
                 exp::TEACHER,
+            ),
+            (
+                "Two players",
+                "a second guitar, with its own part, sound and score; its page then shows in the list",
+                crate::duet::enabled(&st.config),
+                crate::duet::ON_KEY,
             ),
         ] {
             self.named = Some(("PRACTICE", name));
@@ -846,7 +852,11 @@ mod tests {
         assert_eq!(headings, ["APP", "NOTES", "SONG SCREEN", "TUNER"]);
         assert_eq!(
             rows(&mut st, "experimental"),
-            [("PRACTICE", "Difficulty levels"), ("PRACTICE", "Teacher card")]
+            [
+                ("PRACTICE", "Difficulty levels"),
+                ("PRACTICE", "Teacher card"),
+                ("PRACTICE", "Two players")
+            ]
         );
         for h in headings {
             let n = display.iter().filter(|r| r.0 == h).count();

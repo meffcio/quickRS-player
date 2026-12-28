@@ -137,7 +137,7 @@ The above, and from 0.6.0:
 * **The player's layout.** The song's title, part, tuning and speed are on a
   card at the top of the right-hand column. Zoom, bar width and string spacing
   are under *Tab size* on the tab's toolbar; the highway's note speed, note size
-  and camera under *Highway size*.
+  and camera under *Highway settings*.
 * **The converter is inside quickRS**: Settings > *Library* > *Convert songs
   to feedpaks*. An older version's `quickRS Converter.exe` and `Convert
   songs.bat` in your quickRS folder can be deleted.

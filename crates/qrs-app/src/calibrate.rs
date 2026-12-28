@@ -354,6 +354,9 @@ pub fn auto_kind(st: &AppState, name: &str) -> Kind {
 
 /// What the input now listening plays (a guitar with none).
 pub fn instrument(st: &AppState) -> Instrument {
+    if st.config.second {
+        return crate::duet::instrument(st);
+    }
     match current_input(st) {
         Some((id, _)) => load(&st.config, &id).instrument,
         None => default_instrument(&st.config),
@@ -362,6 +365,9 @@ pub fn instrument(st: &AppState) -> Instrument {
 
 /// The guitar input now listening: (its id, its name).
 pub fn current_input(st: &AppState) -> Option<(String, String)> {
+    if st.config.second {
+        return crate::duet::current_input(st); // (in Player 2's amp room)
+    }
     let e = st.audio.as_ref()?.engine.clone();
     let input = e.status().input?;
     Some((

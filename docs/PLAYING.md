@@ -39,6 +39,7 @@ over it, and three knobs: your guitar, the song and the master volume.
 * [What's switched on](#whats-switched-on)
 * [The cards](#the-cards)
 * [Levels and the Teacher](#levels-and-the-teacher) (experimental)
+* [Two players](#two-players) (experimental)
 
 
 ### Before the song starts
@@ -98,7 +99,8 @@ says what the mark means and how to play it.
 
 **Full view.** In the full view your score and the Shapes panel float
 over the tab as see-through cards, folded to small pills to begin with ("SCORE
-3,100 · 15%"). Click a pill to open its card. They stay clear of the row you're
+3,100 · 15%"). Click a pill to open its card; *Part* opens the song's parts, to
+switch between. They stay clear of the row you're
 reading and the next one, and move to another corner when the rows come down
 to them.
 
@@ -118,17 +120,19 @@ does: it only pans and moves in or out, seldom and early.
 
 On the highway's own toolbar:
 
-* *Highway size* opens a card with *Note speed* (how far apart the notes are;
+* *Highway settings* opens a card with *Note speed* (how far apart the notes are;
   turning it up spreads them out but never makes them show up later), *Note
-  size* (bigger or smaller; the camera moves closer or further) and *Camera*
-  (livelier, as RS's, or steadier, holding a view as long as it can).
+  size* (bigger or smaller; the camera moves closer or further), *Camera*
+  (livelier, as RS's, or steadier, holding a view as long as it can) and *Low E
+  at the bottom* (`I`), which turns the strings over.
 * Full view (`F`): the highway fills the whole window, with your score and
-  the Shapes panel floating along the top, clear of the notes.
+  the Shapes panel floating along the top, clear of the notes, and *Part* as a
+  pill that opens to switch parts.
 * Full screen (`F11`): the window covers the whole monitor.
 
-And from the keyboard: `↑` `↓` make the notes bigger or smaller, `I` puts low E
-at the bottom instead of the top, `K` shows chord names as charted or as
-numbers in the song's key, and `D` steps through the backgrounds.
+And from the keyboard: `↑` `↓` make the notes bigger or smaller, `K` shows
+chord names as charted or as numbers in the song's key, and `D` steps through
+the backgrounds.
 
 quickRS opens its window as you left it: the same place and size, maximized or
 full screen. If that place can't be reached any more (that monitor is gone, or
@@ -578,3 +582,54 @@ level is kept as a run at that level, so it never counts as a full score. A
 song with a single level (many custom songs) always shows every note.
 
 ![The Teacher card: the song's level, a column for every phrase, and this phrase's level and lock. On the tab, the notes the level leaves out are faded](../screenshots/teacher.png)
+
+
+### Two players
+
+This is **experimental**, and off until you turn it on in Settings (`F2`) >
+*Experimental*. Without it nothing about a second player shows anywhere, and
+their input stays closed. With it, Settings has a page of its own for it: *Two
+players*.
+
+**Starting.** In *Pick a part*, click **2 players** (`D`). Pick a part in each
+column, the same one if you like, then *Play together* (`Enter`). `←` `→`
+change column, `↑` `↓` or the number keys pick. Both start from the top, so
+both scores are of the whole song: nobody joins halfway.
+
+**Player 2's guitar** (Settings > *Two players*). *Automatic* takes a second
+Real Tone cable, else a free channel of Player 1's interface; or pick one.
+*No guitar* only shows them the notes. For two guitars on one interface, set
+Player 1 to a single channel in Settings > *Sound*. On Windows a second
+interface needs WASAPI; one ASIO interface gives two channels. They're heard in
+the menus too, as you are; *Hear their guitar* mutes them, and they're still
+scored.
+
+**Player 2's sound.** *The song's* plays the tones of the part they're on.
+*Their rig* is their own, set up in their amp room: *Open Player 2's amp room*
+there, or *Player 1* / *Player 2* at the top of the room. The sounds you save
+are there for both. Neither player's tone changes the other's.
+
+**The screen.** *Two windows* (drag Player 2's to another monitor, `F11`
+makes it full screen), *Stacked* or *Side by side*; `F6` or the *Layout* key changes it as you
+play. Each has their own tab or highway: `V` switches Player 1's and `Shift+V`
+Player 2's. The lyrics are each player's own too: the *Lyrics* key on their
+side, or `Y` and `Shift+Y`. In Player 2's own window its keys act on their side
+only (`V`, `Y`, `A` the next part, `I` the strings, `M` mute, `G` their input
+and sound), and the window opens again where you left it. *Highway settings*
+and *Tab size* are their own too, and start as Player 1's until they change them.
+`Space` in either window plays and pauses for both; speed, loops and the
+position are in the main window.
+
+**Volume and pan.** Player 2's volume is in Settings, and a knob in the duet.
+Each guitar can sit to the left or right, in a duet only: double-click a pan
+control for the middle. The backing track keeps its stereo mix.
+
+**Leaving.** If Player 2 has to stop (a cable gives up), *Leave song* in their
+*Audio* panel (`G`), or closing their window, lets Player 1 play on alone. They
+come back with a new start from *Pick a part*. *Play again* at the end starts
+both from the top.
+
+**Results.** The card shows both: accuracy, hits and misses, best streak and
+points. Compare the accuracy; parts have different numbers of notes. Both runs
+are saved by the usual rules ([Scoring](#scoring)), each under its own part.
+*Review*, play counts, practice time and levels are Player 1's.

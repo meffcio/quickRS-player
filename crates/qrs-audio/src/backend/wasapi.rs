@@ -38,8 +38,8 @@ use super::{
     MakeOutput, OpenError, OutputRequest, Stream, StreamInfo, oerr,
 };
 use crate::clock::now_ns;
-use crate::rt::input::InputSide;
 use crate::rt::output::OutputSide;
+use crate::rt::second::CaptureSide;
 
 /// Initialise COM on the calling thread (multithreaded apartment). Harmless if already initialised.
 pub fn com_init() {
@@ -790,7 +790,7 @@ fn run_render(c: Client, mut side: OutputSide, stop: &AtomicBool, failure: &Fail
     }
 }
 
-fn run_capture(c: Client, mut side: InputSide, stop: &AtomicBool, failure: &Failure) {
+fn run_capture(c: Client, mut side: CaptureSide, stop: &AtomicBool, failure: &Failure) {
     unsafe {
         let capture: IAudioCaptureClient = match c.client.GetService() {
             Ok(r) => r,

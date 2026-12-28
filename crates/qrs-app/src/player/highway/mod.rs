@@ -84,7 +84,12 @@ pub fn gem_from(cfg: &qrs_library::Config) -> usize {
 }
 
 pub fn size_from(cfg: &qrs_library::Config) -> usize {
-    let pct = match cfg.get("hw_size") {
+    size_from_key(cfg, "hw_size")
+}
+
+/// The note size step saved under `key` (Player 2 has their own).
+pub fn size_from_key(cfg: &qrs_library::Config, key: &str) -> usize {
+    let pct = match cfg.get(key) {
         Some(serde_json::Value::Number(n)) => n.as_f64(),
         Some(serde_json::Value::String(s)) => s.trim().trim_end_matches('%').parse().ok(),
         _ => None,
@@ -127,10 +132,36 @@ pub struct HwOut {
 }
 
 impl HwOut {
-    /// The window over the whole monitor (F11), on the tab's and the highway's toolbar (`bar`); lit while it is.
-    pub(super) fn full_screen_key(&mut self, ui: &Ui, r: Rect, bar: &str, tip_at: Pos2) {
+    /// The view (both halves of a duet) over the whole window, the page round it put away.
+    pub(super) fn full_view_key(&mut self, ui: &Ui, r: Rect, full: bool, tip_at: Pos2) {
+        let icon = if full { Icon::Shrink } else { Icon::Expand };
+        let tip = if full {
+            Tip::new("Leave full view").keys("F / Esc")
+        } else {
+            Tip::new("Full view: fills the window").keys("F")
+        };
+        self.square_key(ui, r, ("hw-tool", "tab_full"), (icon, false), (tip, tip_at));
+    }
+
+    /// The window over the whole monitor: the window it's drawn in, Player 1's or Player 2's. `bar`: whose toolbar
+    /// it's on (both windows are drawn in one frame, so their keys can't share an id).
+    pub(super) fn full_screen_key(&mut self, ui: &Ui, r: Rect, bar: &'static str, tip_at: Pos2) {
         let full = ui.ctx().input(|i| i.viewport().fullscreen == Some(true));
-        let resp = interact(ui, r, (bar, "window_full"), Sense::click());
+        let label = if full { "Leave full screen" } else { "Full screen" };
+        let tip = Tip::new(label).keys("F11");
+        self.square_key(ui, r, (bar, "window_full"), (Icon::Screen, full), (tip, tip_at));
+    }
+
+    /// An icon's key, lit while what it does is on. Its id's second half is what a click does.
+    fn square_key(
+        &mut self,
+        ui: &Ui,
+        r: Rect,
+        id: (&'static str, &'static str),
+        (icon, lit): (Icon, bool),
+        (tip, tip_at): (Tip, Pos2),
+    ) {
+        let resp = interact(ui, r, id, Sense::click());
         let depth = if resp.is_pointer_button_down_on() {
             4.0
         } else {
@@ -138,19 +169,18 @@ impl HwOut {
         };
         let p = ui.painter();
         paint::inset(p, r, None, depth, Fill::Base);
-        let ink = match (full, resp.hovered()) {
+        let ink = match (lit, resp.hovered()) {
             (true, _) => t().accent_ink,
             (_, true) => t().text,
             _ => t().caption,
         };
-        icons::icon(p, Icon::Screen, mid(r), 13.0, ink);
+        icons::icon(p, icon, mid(r), 13.0, ink);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            let label = if full { "Leave full screen" } else { "Full screen" };
-            self.tip = Some((Tip::new(label).keys("F11"), tip_at, Align2::RIGHT_TOP));
+            self.tip = Some((tip, tip_at, Align2::RIGHT_TOP));
         }
         if resp.clicked() {
-            self.acts.push("window_full");
+            self.acts.push(id.1);
         }
     }
 }
@@ -269,6 +299,8 @@ pub struct Highway {
     pub size_key: Rect,
     /// The toolbar's Lyrics key (P54.21, D357): None for a song without lyrics (no key), else the band shown or not.
     pub lyrics_key: Option<bool>,
+    /// The toolbar has a duet's Layout key.
+    pub layout_key: bool,
     /// The highest the highway reaches on screen this frame (its far end with a chord's box and name over the top
     /// string; a y in points): the lyric band stays above it.
     pub sky: f32,
@@ -316,6 +348,7 @@ impl Highway {
             pop_open: false,
             size_key: Rect::NOTHING,
             lyrics_key: None,
+            layout_key: false,
             sky: 0.0,
             lanes: Vec::new(),
             tools_plate: Rect::NOTHING,
@@ -648,6 +681,28 @@ impl Highway {
         now: f64,
         well: Rect,
     ) -> HwOut {
+        self.draw_stage(ui, chart, states, now, well);
+        // (over a dark stage the smoked glass in every theme, D1032)
+        if self.backdrop.is_light() {
+            self.draw_hud(ui, well);
+            self.tools(ui, well)
+        } else {
+            qrs_ui::theme::in_art(|| {
+                self.draw_hud(ui, well);
+                self.tools(ui, well)
+            })
+        }
+    }
+
+    /// The highway alone (Player 2 has a toolbar of their own).
+    pub(super) fn draw_stage(
+        &mut self,
+        ui: &mut Ui,
+        chart: &Chart,
+        states: &[Option<Judgement>],
+        now: f64,
+        well: Rect,
+    ) {
         self.cache(chart);
         self.track(states, now);
         let marks: Vec<Option<(Judgement, f32)>> = self
@@ -734,31 +789,21 @@ impl Highway {
         );
         self.sky = sky;
         self.lanes = lanes;
-        // (over a dark stage the smoked glass in every theme, D1032)
-        let out = if backdrop.is_light() {
-            self.draw_hud(ui, well);
-            self.tools(ui, well)
-        } else {
-            qrs_ui::theme::in_art(|| {
-                self.draw_hud(ui, well);
-                self.tools(ui, well)
-            })
-        };
         // the stage's lights and sky move paused too: 30 frames a second then (playing, the player asks for every
         // frame, D632)
         crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);
-        out
     }
 
     /// The streak readout: a small plate at the well's top left, level with the toolbar, over the stage's sky (the
     /// highway runs to the right of the middle, so no note passes there). "×3" in the heat's colour, then the count
     /// and "streak"; it appears with the first tier (10 notes, x2) and fades as the arc cools when the streak breaks.
-    fn draw_hud(&self, ui: &mut Ui, well: Rect) {
+    /// Returns the plate while it shows.
+    pub(super) fn draw_hud(&self, ui: &mut Ui, well: Rect) -> Option<Rect> {
         let _steady = qrs_ui::text::steady();
         let Hud { streak, mult, heat } = self.hud;
         let show = heat.clamp(0.0, 1.0);
         if show <= 0.01 {
-            return;
+            return None;
         }
         let ctx = ui.ctx().clone();
         let th = t();
@@ -827,36 +872,35 @@ impl Highway {
             Align2::LEFT_CENTER,
             None,
         );
+        Some(plate)
     }
 
     /// The highway's toolbar, floating at its top right like the tab's (calmer since P54.6, D221): the RS Highway key
-    /// (back to the tab), one quiet "Highway" key whose card (`sizepop`, the player draws it) holds note speed, note
-    /// size and the camera, full view and full screen. Low E at the bottom, chord names and the background are in Controls ›
-    /// View and Settings › Display (and on I, K, D). See-through at rest, solid while the pointer is on it or just
-    /// after a change.
+    /// (back to the tab), one quiet "Highway settings" key whose card (`sizepop`, the player draws it) holds note
+    /// speed, note size, the camera and low E at the bottom, full view and full screen. Chord names and the background
+    /// are in Controls › View and Settings › Display (and on K, D). See-through at rest, solid while the pointer is on
+    /// it or just after a change.
     fn tools(&mut self, ui: &mut Ui, well: Rect) -> HwOut {
         let ctx = ui.ctx().clone();
-        let th = t();
-        let mut out = HwOut {
-            acts: Vec::new(),
-            tip: None,
-        };
+        let mut out = HwOut::default();
         let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
         let rs_w = super::PlayerView::rs_highway_w(&ctx);
         // the Lyrics key, only in a song with lyrics (P54.21, D357)
-        let lyr_st = Style::new(12.0, 700, th.text);
-        let lyr_w = self.lyrics_key.map_or(0.0, |_| {
-            snap(text::width(&ctx, LYRICS_KEY, lyr_st).ceil() + 2.0 * px(9.0))
-        });
+        let lyr_w = self.lyrics_key.map_or(0.0, |_| word_key_w(&ctx, LYRICS_KEY));
         let lyr_gap = if self.lyrics_key.is_some() {
             lyr_w + gap
+        } else {
+            0.0
+        };
+        let lay_w = if self.layout_key {
+            word_key_w(&ctx, LAYOUT_KEY) + gap
         } else {
             0.0
         };
         let width_with = |label: Option<&str>| {
             let kw = super::sizepop::key_w(&ctx, label);
             (
-                snap(2.0 * pad + rs_w + gap + kw + gap + lyr_gap + key + gap + key),
+                snap(2.0 * pad + rs_w + gap + kw + gap + lyr_gap + lay_w + key + gap + key),
                 kw,
             )
         };
@@ -914,11 +958,7 @@ impl Highway {
             let resp = super::sizepop::size_key(&tu, &p, r, "hw", label, self.pop_open);
             self.size_key = r;
             if resp.hovered() && !self.pop_open {
-                out.tip = Some((
-                    Tip::new("Highway: note speed, note size, camera"),
-                    tip_at(r),
-                    Align2::RIGHT_TOP,
-                ));
+                out.tip = Some((Tip::new(HW_SIZE_TIP), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
                 out.acts.push("size_pop");
@@ -928,79 +968,79 @@ impl Highway {
         // the lyric band over the stage on or off (Y)
         if let Some(on) = self.lyrics_key {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(lyr_w, key));
-            let resp = interact(&tu, r, ("hw-tool", "lyrics"), Sense::click());
-            let depth = if resp.is_pointer_button_down_on() {
-                4.0
-            } else {
-                3.0
-            };
-            paint::inset(&p, r, None, depth, Fill::Base);
-            // (quiet: a recessed key, its word in the accent while the band shows)
-            let ink = match (on, resp.hovered()) {
-                (true, _) => th.accent_ink,
-                (false, true) => th.text,
-                (false, false) => th.caption,
-            };
-            txt(
-                &p,
-                LYRICS_KEY,
-                mid(r),
-                12.0,
-                ink,
-                700,
-                Align2::CENTER_CENTER,
-                None,
-            );
+            let resp = word_key(&tu, r, ("hw-tool", "lyrics"), LYRICS_KEY, on);
             if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                let label = if on { "Hide the lyrics" } else { "Show the lyrics" };
-                out.tip = Some((Tip::new(label).keys("Y"), tip_at(r), Align2::RIGHT_TOP));
+                out.tip = Some((Tip::new(lyrics_tip(on)).keys("Y"), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
                 out.acts.push("hw_lyrics");
             }
             x = r.max.x + gap;
         }
-        // full view
-        {
-            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
-            let resp = interact(&tu, r, ("hw-tool", "tab_full"), Sense::click());
-            let depth = if resp.is_pointer_button_down_on() {
-                4.0
-            } else {
-                3.0
-            };
-            paint::inset(&p, r, None, depth, Fill::Base);
-            let ink = if resp.hovered() { th.text } else { th.caption };
-            icons::icon(
-                &p,
-                if self.full { Icon::Shrink } else { Icon::Expand },
-                mid(r),
-                13.0,
-                ink,
-            );
+        // the next layout of a duet
+        if self.layout_key {
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(lay_w - gap, key));
+            let resp = word_key(&tu, r, ("hw-tool", "duet_layout"), LAYOUT_KEY, false);
             if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                let (label, k) = if self.full {
-                    ("Leave full view", "F / Esc")
-                } else {
-                    ("Full view: fills the window", "F")
-                };
-                out.tip = Some((Tip::new(label).keys(k), tip_at(r), Align2::RIGHT_TOP));
+                out.tip = Some((Tip::new(LAYOUT_TIP).keys("F6"), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
-                out.acts.push("tab_full");
+                out.acts.push("duet_layout");
             }
             x = r.max.x + gap;
         }
         let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
+        out.full_view_key(&tu, r, self.full, tip_at(r));
+        let r = r.translate(vec2(key + gap, 0.0));
         out.full_screen_key(&tu, r, "hw-tool", tip_at(r));
         out
     }
 }
 
 /// The toolbar's Lyrics key's word.
-const LYRICS_KEY: &str = "Lyrics";
+pub(super) const LYRICS_KEY: &str = "Lyrics";
+
+pub(super) fn lyrics_tip(on: bool) -> &'static str {
+    if on { "Hide the lyrics" } else { "Show the lyrics" }
+}
+
+/// The key of a duet's layouts, on both of Player 1's toolbars.
+pub(super) const LAYOUT_KEY: &str = "Layout";
+pub(super) const LAYOUT_TIP: &str = "Two windows, stacked or side by side";
+
+/// The "Highway settings" key's tip, on each player's toolbar.
+pub(super) const HW_SIZE_TIP: &str = "Highway: note speed, note size, camera, low E at the bottom";
+
+/// The tip of the switch that puts low E at the bottom.
+pub(super) const INVERT_TIP: &str = "Turn the strings over";
+
+/// A toolbar key that is one word: its width.
+pub(super) fn word_key_w(ctx: &egui::Context, word: &str) -> f32 {
+    snap(text::width(ctx, word, Style::new(12.0, 700, t().text)).ceil() + 2.0 * px(9.0))
+}
+
+/// The key: quiet, a recessed plate, its word in the accent while what it turns on is `lit`.
+pub(super) fn word_key(ui: &Ui, r: Rect, id: (&str, &str), word: &str, lit: bool) -> egui::Response {
+    let th = t();
+    let p = ui.painter();
+    let resp = interact(ui, r, id, Sense::click());
+    let depth = if resp.is_pointer_button_down_on() {
+        4.0
+    } else {
+        3.0
+    };
+    paint::inset(p, r, None, depth, Fill::Base);
+    let ink = match (lit, resp.hovered()) {
+        (true, _) => th.accent_ink,
+        (false, true) => th.text,
+        (false, false) => th.caption,
+    };
+    txt(p, word, mid(r), 12.0, ink, 700, Align2::CENTER_CENTER, None);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
 
 /// A chord name for the highway: ♯ for # (drawn by hand). Flats stay flats: the name already follows the tuning's
 /// spelling (D264; P54.39b, round 3: the highway turned Eb tuning's Gb6 back into F♯6).

@@ -160,7 +160,7 @@ fn wheel(page: &mut Page, room: &mut RoomView, st: &mut AppState, at: Pos2, notc
             }
         }
         Wheel::Volume => {
-            let now = room.rack.engine().map_or(0.8, |e| e.guitar_gain());
+            let now = strip::output(room, st);
             let to = strip::output_level((strip::output_frac(now) + step).clamp(0.0, 1.0));
             page.act(room, st, Ask::Volume(to));
         }

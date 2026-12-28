@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::beat::Beat;
+use super::second::{SecondMonitor, balance};
 use super::{Clip, Declick, Fader, OutCmd, PeakMeter, Ramp, Shared, StretchBuffer, Trash, discard};
 use crate::clock::{SongClock, now_ns};
 use crate::decode::{SONG_MAKEUP, SongBuffer};
@@ -126,7 +127,7 @@ impl Cushion {
     }
 
     /// Fill `out` (mono, `frames` samples); false when there's nothing to play this block.
-    fn pull(&mut self, out: &mut [f32], gaps: &std::sync::atomic::AtomicU32) -> bool {
+    pub(super) fn pull(&mut self, out: &mut [f32], gaps: &std::sync::atomic::AtomicU32) -> bool {
         let frames = out.len();
         let target = self.target;
         let mut avail = self.rx.slots();
@@ -250,6 +251,8 @@ pub struct OutputState {
     /// The song's even-level cut (P57.15, D731) as a gain (1: none), times `song_gain`.
     pub song_level: f32,
     pub guitar_gain: f32,
+    /// The guitar from left (-1) to right (1).
+    pub guitar_pan: f32,
     /// The master volume (P57.14): scales what's heard, not what's recorded.
     pub master_gain: f32,
     pub monitor: bool,
@@ -266,6 +269,7 @@ impl Default for OutputState {
             song_gain: 0.8,
             song_level: 1.0,
             guitar_gain: 0.8,
+            guitar_pan: 0.0,
             master_gain: 1.0,
             monitor: true,
         }
@@ -300,6 +304,7 @@ pub struct OutputSide {
     /// up to +3 dBFS into the mix's soft clip. This turns them down instead, from the board's own limit, so at 100 %
     /// and under a board's output passes as it was.
     guitar_limit: crate::board::dsp::Limiter,
+    guitar_pan: Ramp,
     master_gain: Ramp,
     /// The monitored guitar's level as heard: glides when monitoring is switched (P58.7).
     monitor_fade: Fader,
@@ -307,6 +312,8 @@ pub struct OutputSide {
     guitar_live: bool,
     /// Bends back jumps in the guitar.
     declick: Declick,
+    /// The second player's guitar.
+    second: Option<Box<SecondMonitor>>,
     preview: Option<Preview>,
     /// A clip that was replaced, fading out under the new one.
     preview_old: Option<Preview>,
@@ -364,6 +371,8 @@ impl OutputSide {
                 GUITAR_LIMIT_DB,
                 GUITAR_LIMIT_ATTACK_MS,
             ),
+            guitar_pan: Ramp::new(state.guitar_pan),
+            second: None,
             master_gain: Ramp::new(state.master_gain),
             monitor_fade: Fader::new(if state.monitor { 1.0 } else { 0.0 }, rate, MONITOR_FADE),
             guitar_live: false,
@@ -604,6 +613,12 @@ impl OutputSide {
                     }
                 }
                 OutCmd::GuitarGain(g) => self.guitar_gain.target = g,
+                OutCmd::GuitarPan(p) => self.guitar_pan.target = p.clamp(-1.0, 1.0),
+                OutCmd::SecondMonitor(m) => {
+                    if let Some(old) = self.second.replace(m) {
+                        discard(&mut self.trash, Trash::SecondMonitor(old));
+                    }
+                }
                 OutCmd::MasterGain(g) => self.master_gain.target = g,
                 OutCmd::Monitor(m) => self.monitor_fade.target = if m { 1.0 } else { 0.0 },
                 OutCmd::Preview {
@@ -947,13 +962,16 @@ impl OutputSide {
                 self.guitar[i] = g * self.guitar_limit.gain(g);
             }
         }
+        let (pan0, pstep) = self.guitar_pan.block(frames);
+        let pan_at = |i: usize| pan0 + pstep * i as f32;
         // heard as the monitor fades (what isn't heard goes to a recording instead, below)
         if have_guitar && !self.monitor_fade.silent() {
             for i in 0..frames {
                 let m = self.monitor_fade.tick();
                 let g = self.guitar[i] * m;
-                self.mix[2 * i] += g;
-                self.mix[2 * i + 1] += g;
+                let (l, r) = balance(g, pan_at(i));
+                self.mix[2 * i] += l;
+                self.mix[2 * i + 1] += r;
                 // (what's left, for the recording)
                 self.guitar[i] -= g;
             }
@@ -961,6 +979,15 @@ impl OutputSide {
             // (the fade moves on whether or not there's a guitar)
             for _ in 0..frames {
                 self.monitor_fade.tick();
+            }
+        }
+
+        // the second player's, heard and in the recording
+        if let Some(m) = &mut self.second {
+            if !m.gone() {
+                m.mix(&mut self.mix[..2 * frames], &sh, &mut self.trash);
+            } else if let Some(gone) = self.second.take() {
+                discard(&mut self.trash, Trash::SecondMonitor(gone));
             }
         }
 
@@ -980,7 +1007,11 @@ impl OutputSide {
             let (l, r) = (soft_clip(l), soft_clip(r));
             if self.record.is_some() {
                 let g = if unheard { self.guitar[i] } else { 0.0 };
-                let (a, b) = (soft_clip(self.mix[2 * i] + g), soft_clip(self.mix[2 * i + 1] + g));
+                let (gl, gr) = balance(g, pan_at(i));
+                let (a, b) = (
+                    soft_clip(self.mix[2 * i] + gl),
+                    soft_clip(self.mix[2 * i + 1] + gr),
+                );
                 self.rec[2 * i] = a;
                 self.rec[2 * i + 1] = b;
             }
@@ -1012,7 +1043,7 @@ impl OutputSide {
 /// as it is (only the overshoot of the board limiter's attack, already bent by its last knee, can be touched).
 pub const GUITAR_LIMIT_DB: f32 = crate::board::dsp::LIMIT_DB;
 /// Faster than the board's 0.2 ms: with the board's, a pick 6 dB over overshot into the mix's soft clip.
-const GUITAR_LIMIT_ATTACK_MS: f32 = 0.05;
+pub(super) const GUITAR_LIMIT_ATTACK_MS: f32 = 0.05;
 
 /// Where the output's soft clip starts bending (-1.4 dBFS): the output's real clip point.
 pub const SOFT_KNEE: f32 = 0.85;
@@ -1041,6 +1072,44 @@ mod tests {
     /// A song buffer's sample for a level heard at unity (the decoder stores songs `SONG_HEADROOM` under, P58.1).
     fn at(v: f32) -> i16 {
         (v * crate::decode::SONG_HEADROOM * 32768.0).round() as i16
+    }
+
+    #[test]
+    fn pan_moves_only_the_guitar_and_keeps_centre_gain() {
+        let shared = Arc::new(Shared::new(12));
+        let (mut tx, rx) = rtrb::RingBuffer::<OutCmd>::new(16);
+        let (trash, _trash_rx) = rtrb::RingBuffer::<Trash>::new(16);
+        let mut out = OutputSide::new(
+            48000,
+            OutputState {
+                song: Some(Arc::new(SongBuffer {
+                    rate: 48000,
+                    samples: Arc::new(vec![4096; 4096]),
+                })),
+                playing: true,
+                song_gain: 1.0 / SONG_MAKEUP,
+                guitar_gain: 1.0,
+                guitar_pan: -1.0,
+                ..Default::default()
+            },
+            shared,
+            rx,
+            trash,
+            MonitorSource::Duplex,
+            128,
+        );
+        let mut buffer = [0.0; 256];
+        let guitar = [0.2; 128];
+        for (pan, l, r) in [(-1.0, 0.2, 0.0), (0.0, 0.2, 0.2), (1.0, 0.0, 0.2)] {
+            assert!(tx.push(OutCmd::GuitarPan(pan)).is_ok());
+            for _ in 0..2 {
+                out.process_block(&mut buffer, 2, 0, Some(&guitar));
+            }
+            for frame in buffer.chunks_exact(2) {
+                assert!((frame[0] - soft_clip(0.125 + l)).abs() < 0.0001);
+                assert!((frame[1] - soft_clip(0.125 + r)).abs() < 0.0001);
+            }
+        }
     }
 
     /// The even level (P57.15) turned on and off while a loud steady song plays glides there: no step bigger than

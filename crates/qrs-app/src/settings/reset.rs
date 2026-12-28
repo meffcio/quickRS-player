@@ -74,7 +74,27 @@ pub fn keys(page: &str) -> &'static [&'static str] {
             // the floor's fret numbers (P57.2)
             "hw_fret_numbers",
         ],
-        "experimental" => &[crate::experimental::LEVELS, crate::experimental::TEACHER],
+        "experimental" => &[
+            crate::experimental::LEVELS,
+            crate::experimental::TEACHER,
+            crate::duet::ON_KEY,
+        ],
+        // (their tone and their rig are kept, as Player 1's are)
+        crate::duet::PAGE => &[
+            crate::duet::INPUT_KEY,
+            crate::duet::LAYOUT_KEY,
+            crate::duet::VIEW_KEY,
+            crate::duet::LYRICS_KEY,
+            crate::duet::VOL_KEY,
+            crate::duet::PAN_KEY,
+            crate::duet::SECOND_PAN_KEY,
+            crate::duet::HW_SPEED_KEY,
+            crate::duet::HW_SIZE_KEY,
+            crate::duet::HW_CAMERA_KEY,
+            crate::duet::HW_INVERT_KEY,
+            crate::duet::TAB_WIDTH_KEY,
+            crate::duet::TAB_HEIGHT_KEY,
+        ],
         // (the note widget's place and size are kept: they're where you put it, not settings)
         "widget" => &[
             "note_widget",
@@ -96,7 +116,7 @@ pub fn keys(page: &str) -> &'static [&'static str] {
 }
 
 /// The pages Reset all resets (all but Tone: your tone is kept).
-pub const ALL: [&str; 8] = [
+pub const ALL: [&str; 9] = [
     "sound",
     "timing",
     "display",
@@ -104,6 +124,7 @@ pub const ALL: [&str; 8] = [
     "library",
     "about",
     "experimental",
+    crate::duet::PAGE,
     "nam",
 ];
 
@@ -174,6 +195,7 @@ pub fn groups(page: &str) -> &'static [&'static str] {
         "library" => &["library"],
         "widget" => &["widget"],
         "experimental" => &["experimental"],
+        crate::duet::PAGE => &[crate::duet::PAGE],
         "nam" => &["nam"],
         _ => &[],
     }
@@ -221,7 +243,12 @@ fn default_of(key: &str) -> Option<Value> {
             json!(false)
         }
         "hw_rs_lights" | "hw_rs_crowd" | "hw_rs_tones" | "hw_rs_sections" | "hw_rs_beats" => json!(false),
-        crate::experimental::LEVELS | crate::experimental::TEACHER | crate::tones::SONGS_OWN => json!(false),
+        crate::experimental::LEVELS
+        | crate::experimental::TEACHER
+        | crate::duet::ON_KEY
+        | crate::tones::SONGS_OWN => json!(false),
+        crate::duet::VOL_KEY => json!(0.6),
+        crate::duet::PAN_KEY | crate::duet::SECOND_PAN_KEY => json!(0.0),
         "note_widget_heat" => json!(crate::notewidget::HEAT_DEFAULT),
         "input_offset" | "av_offset" | "display_offset" => json!(0.0),
         crate::volume::MASTER_KEY => json!(1.0),
@@ -321,6 +348,7 @@ mod tests {
             "library",
             "about",
             "experimental",
+            crate::duet::PAGE,
         ] {
             for k in keys(page) {
                 c.set(k, json!(1));
@@ -362,6 +390,7 @@ mod tests {
             "library",
             "about",
             "experimental",
+            crate::duet::PAGE,
         ];
         for page in pages {
             for k in keys(page) {
@@ -390,6 +419,7 @@ mod tests {
             "library",
             "about",
             "experimental",
+            crate::duet::PAGE,
             "nam",
         ]
         .iter()

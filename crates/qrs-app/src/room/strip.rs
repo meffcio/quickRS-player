@@ -62,6 +62,15 @@ pub(super) fn output_level(frac: f32) -> f32 {
     crate::volume::level(frac * crate::volume::GUITAR_MAX, crate::volume::GUITAR_MAX)
 }
 
+/// The guitar's volume now (Player 2's rack has no engine: theirs is in the config).
+pub(super) fn output(room: &RoomView, st: &AppState) -> f32 {
+    match room.rack.engine() {
+        Some(e) => e.guitar_gain(),
+        None if room.second() => crate::duet::volume(&st.config),
+        None => st.config.f64("guitar_volume", 0.8) as f32,
+    }
+}
+
 /// The guitar's output level (the engine's guitar gain, config.json `guitar_volume`: the player's GUITAR knob,
 /// 0-200 %).
 pub(super) fn set_output(room: &mut RoomView, st: &mut AppState, g: f32) {

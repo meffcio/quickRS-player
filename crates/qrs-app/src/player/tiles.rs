@@ -2308,14 +2308,6 @@ impl PlayerView {
         if !self.hw_lyrics || self.lyrics.is_empty() {
             return;
         }
-        let sung = lyrics::sung_at(&self.lyrics, &self.lyric_starts, now);
-        let Some(m) = sung.main.map(|i| &self.lyrics[i]) else {
-            return;
-        };
-        let ctx = ui.ctx().clone();
-        let th = t();
-        let ink = LyricInk::on(self.highway.sky_ground(), th.accent, th.accent_ink);
-        let p = ui.painter().with_clip_rect(well);
         let r = keep_left_of(
             keep_right_of(
                 hw_lyric_room(well, sky, self.dock(super::dock::Page::Highway).rects()),
@@ -2324,63 +2316,11 @@ impl PlayerView {
             // (the size card, while it's open: it covered the line's end, R1 L9)
             self.size_pop_rect.is_positive().then_some(self.size_pop_rect),
         );
-        let (pad_x, pad_y) = (px(6.0), px(7.0));
-        let avail_w = r.width().min(px(760.0)) - 2.0 * pad_x;
-        let (size, line_h) = if well.height() >= px(480.0) {
-            (22.0, px(30.0))
-        } else {
-            (18.0, px(25.0))
+        let words = Words {
+            lines: &self.lyrics,
+            starts: &self.lyric_starts,
         };
-        let (n_size, n_h) = (15.0, px(22.0));
-        let room = r.height() - 2.0 * pad_y;
-        if avail_w < px(160.0) || room < line_h {
-            return;
-        }
-        let max_rows = if room >= 2.0 * line_h + n_h { 2 } else { 1 };
-        // the sung line on one row at its size, or down to 85% of it, before it breaks (R1 M18)
-        let size = [1.0f32, 0.925, 0.85]
-            .into_iter()
-            .map(|k| size * k)
-            .find(|&s| karaoke_rows(&ctx, m, s, avail_w, 2, now).len() == 1)
-            .unwrap_or(size * 0.85);
-        let rows = karaoke_rows(&ctx, m, size, avail_w, max_rows, now);
-        let used = rows.len() as f32 * line_h;
-        let next = sung
-            .line
-            .and(sung.next)
-            .map(|n| self.lyrics[n].text().trim().to_string())
-            .filter(|n| !n.is_empty());
-        let cx = snap_px(r.center().x);
-        let top0 = r.min.y + pad_y;
-        let top = top0 + half(line_h - px(size + 4.0));
-        paint_karaoke(
-            &p,
-            m,
-            &rows,
-            sung.line.is_some(),
-            (cx, top),
-            (size, line_h),
-            now,
-            avail_w,
-            &ink,
-        );
-        if let Some(n) = next {
-            // never cut: smaller (to 85%), then in two lines; not shown when there's no room for it whole
-            let width = |s: &str, size: f32| text::width(&ctx, s, Style::new(size, 700, ink.to_come));
-            let n_size = [1.0f32, 0.925, 0.85]
-                .into_iter()
-                .map(|k| n_size * k)
-                .find(|&s| width(&n, s) <= avail_w)
-                .unwrap_or(n_size * 0.85);
-            let lines = whole_words(&n, |s| width(s, n_size) <= avail_w);
-            if let Some(lines) = lines.filter(|l| l.len() <= 2 && room >= used + l.len() as f32 * n_h) {
-                for (k, line) in lines.iter().enumerate() {
-                    let at = pos2(cx, top0 + used + px(2.0) + k as f32 * n_h);
-                    halo(&p, line, at, n_size, 700, Align2::CENTER_TOP, None, &ink);
-                    txt(&p, line, at, n_size, ink.to_come, 700, Align2::CENTER_TOP, None);
-                }
-            }
-        }
+        words.over_highway(ui, self.highway.sky_ground(), well, r, now);
     }
 
     /// The folded score's few words (P54.21, the dock's pill since P54.33): "12,345 · 87%", "no input" or "–".
@@ -2972,6 +2912,84 @@ fn halo(
     ring(1.4, 8, k.halo_a * 0.42);
 }
 
+/// The song's words, for either player's highway.
+#[derive(Clone, Copy)]
+pub(super) struct Words<'a> {
+    pub(super) lines: &'a [qrs_formats::lyrics::Line],
+    pub(super) starts: &'a [f64],
+}
+
+impl Words<'_> {
+    /// The line being sung and the next one, in the room `r` of the highway `well` (`draw_hw_lyrics` says how).
+    pub(super) fn over_highway(self, ui: &Ui, ground: Color32, well: Rect, r: Rect, now: f64) {
+        let sung = lyrics::sung_at(self.lines, self.starts, now);
+        let Some(m) = sung.main.map(|i| &self.lines[i]) else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let th = t();
+        let ink = LyricInk::on(ground, th.accent, th.accent_ink);
+        let p = ui.painter().with_clip_rect(well);
+        let (pad_x, pad_y) = (px(6.0), px(7.0));
+        let avail_w = r.width().min(px(760.0)) - 2.0 * pad_x;
+        let (size, line_h) = if well.height() >= px(480.0) {
+            (22.0, px(30.0))
+        } else {
+            (18.0, px(25.0))
+        };
+        let (n_size, n_h) = (15.0, px(22.0));
+        let room = r.height() - 2.0 * pad_y;
+        if avail_w < px(160.0) || room < line_h {
+            return;
+        }
+        let max_rows = if room >= 2.0 * line_h + n_h { 2 } else { 1 };
+        // the sung line on one row at its size, or down to 85% of it, before it breaks (R1 M18)
+        let size = [1.0f32, 0.925, 0.85]
+            .into_iter()
+            .map(|k| size * k)
+            .find(|&s| karaoke_rows(&ctx, m, s, avail_w, 2, now).len() == 1)
+            .unwrap_or(size * 0.85);
+        let rows = karaoke_rows(&ctx, m, size, avail_w, max_rows, now);
+        let used = rows.len() as f32 * line_h;
+        let next = sung
+            .line
+            .and(sung.next)
+            .map(|n| self.lines[n].text().trim().to_string())
+            .filter(|n| !n.is_empty());
+        let cx = snap_px(r.center().x);
+        let top0 = r.min.y + pad_y;
+        let top = top0 + half(line_h - px(size + 4.0));
+        paint_karaoke(
+            &p,
+            m,
+            &rows,
+            sung.line.is_some(),
+            (cx, top),
+            (size, line_h),
+            now,
+            avail_w,
+            &ink,
+        );
+        if let Some(n) = next {
+            // never cut: smaller (to 85%), then in two lines; not shown when there's no room for it whole
+            let width = |s: &str, size: f32| text::width(&ctx, s, Style::new(size, 700, ink.to_come));
+            let n_size = [1.0f32, 0.925, 0.85]
+                .into_iter()
+                .map(|k| n_size * k)
+                .find(|&s| width(&n, s) <= avail_w)
+                .unwrap_or(n_size * 0.85);
+            let lines = whole_words(&n, |s| width(s, n_size) <= avail_w);
+            if let Some(lines) = lines.filter(|l| l.len() <= 2 && room >= used + l.len() as f32 * n_h) {
+                for (k, line) in lines.iter().enumerate() {
+                    let at = pos2(cx, top0 + used + px(2.0) + k as f32 * n_h);
+                    halo(&p, line, at, n_size, 700, Align2::CENTER_TOP, None, &ink);
+                    txt(&p, line, at, n_size, ink.to_come, 700, Align2::CENTER_TOP, None);
+                }
+            }
+        }
+    }
+}
+
 /// Where the highway's lyric band may go (P54.21, D356): under the toolbar (12 + 36 + 10 from the well's top), above
 /// the highway's far end (`sky`, 10 clear of it), 16 in from the well's sides and, in the full screen, left of the
 /// dock's cards along the top (`dock`, P54.33).
@@ -3000,7 +3018,7 @@ pub(super) fn keep_right_of(room: Rect, card: Option<Rect>) -> Rect {
 }
 
 /// The room with a card at its right kept out (it ends left of the card where they share rows).
-fn keep_left_of(room: Rect, card: Option<Rect>) -> Rect {
+pub(super) fn keep_left_of(room: Rect, card: Option<Rect>) -> Rect {
     match card {
         Some(c) if c.min.y < room.max.y && c.max.y > room.min.y && c.max.x > room.center().x => {
             let right = (c.min.x - px(16.0)).max(room.min.x);

@@ -65,7 +65,20 @@ impl QuickRs {
 
     /// The amp room, from wherever you are: over the song when one is open. Settings, if it's open, closes for it.
     pub(super) fn open_room(&mut self) {
-        if self.room.is_some() || self.loading.is_some() {
+        self.open_room_of(false);
+    }
+
+    /// Player 1's or Player 2's (`second`) amp room.
+    pub(super) fn open_room_of(&mut self, second: bool) {
+        if self.loading.is_some() {
+            return;
+        }
+        if self.room.is_some() {
+            if second {
+                // (from Settings over a room: that room turns into theirs)
+                self.close_settings();
+                self.switch_room(true);
+            }
             return;
         }
         let door = self.here();
@@ -73,6 +86,15 @@ impl QuickRs {
             self.close_settings();
         }
         let room = match &mut self.player {
+            p if second => {
+                let bar = p.as_mut().and_then(PlayerView::hold_at_bar);
+                if p.is_none() {
+                    self.state.previewer.stop();
+                }
+                let mut r = RoomView::open_second(&mut self.state);
+                (r.door, r.bar) = (door, bar);
+                r
+            }
             Some(p) => {
                 let door = Some(door).filter(|d| matches!(d, Door::Settings(_)));
                 song_room(&mut self.state, p, door)
@@ -87,6 +109,30 @@ impl QuickRs {
         };
         self.room = Some(room);
         self.dim = Some(Dim::arriving(crate::motion::less(&self.state.config)));
+    }
+
+    /// The other player's room in this one's place, with the same way back. A song under it stays held at its bar.
+    fn switch_room(&mut self, second: bool) {
+        let Some(mut r) = self.room.take_if(|r| r.second() != second) else {
+            return;
+        };
+        crate::recording::leaving(&mut self.state, crate::recording::Page::Room);
+        r.leave(&mut self.state);
+        let (door, bar) = (r.door.clone(), r.bar);
+        if r.song
+            && let Some(p) = &mut self.player
+        {
+            p.rack.reload_song(&self.state, r.song_pick());
+            p.rack.tone_in_step(&self.state);
+        }
+        let mut to = match &mut self.player {
+            _ if second => RoomView::open_second(&mut self.state),
+            Some(p) => song_room(&mut self.state, p, Some(door.clone())),
+            None => RoomView::open(&mut self.state),
+        };
+        (to.door, to.bar) = (door, bar);
+        to.arrive();
+        self.room = Some(to);
     }
 
     /// What the downloads card asked for: the amp room on the new capture.
@@ -119,13 +165,18 @@ impl QuickRs {
             && let Some(p) = &mut self.player
         {
             song_again(&mut self.state, p, &r, after);
+        } else if r.second()
+            && let Some(bar) = self.player.as_mut().and_then(|p| p.back_at_bar(after))
+            && let Some(p) = &mut self.player
+        {
+            p.say_for(format!("Bar {bar}"), "", 2.4);
         }
     }
 
     /// Back, by whoever is in the room: through the door it was opened by. A song asked for there opens instead.
     fn leave_room(&mut self) {
         let Some(r) = &mut self.room else { return };
-        let (door, song) = (r.door.clone(), r.want_song.take());
+        let (door, song, second) = (r.door.clone(), r.want_song.take(), r.second());
         let up = Dim::returning(crate::motion::less(&self.state.config));
         self.close_room_in(up.left());
         self.dim = Some(up);
@@ -148,7 +199,8 @@ impl QuickRs {
                 return;
             };
             self.open_song(g, &part);
-            self.tryout = Some(Tryout {
+            // (Player 2's rig isn't one to try over Player 1's part)
+            self.tryout = (!second).then(|| Tryout {
                 title: self.state.song(g).title.clone(),
                 picked: w.picked,
             });
@@ -231,6 +283,13 @@ impl QuickRs {
             r.handle(&mut self.state, ev);
         }
         r.ui(ui, &mut self.state, rect);
+        // (Player 2 turned off in Settings meanwhile: their room goes too)
+        let off = r.second() && !crate::duet::enabled(&self.state.config);
+        if let Some(second) = r.want_player.take().or(off.then_some(false)) {
+            self.switch_room(second);
+            ctx.request_repaint();
+            return;
+        }
         if let Some(sec) = r.want_settings.take() {
             self.open_settings(sec);
             return;

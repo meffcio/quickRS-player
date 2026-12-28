@@ -102,6 +102,12 @@ impl Listen {
     /// Read the input (once a frame it's drawn). Returns whether it's live: sound coming in or the needle still
     /// moving (the caller repaints soon); otherwise it's still and only needs a slow look for sound starting.
     pub fn update(&mut self, e: Option<&Engine>) -> bool {
+        let e = e.filter(|e| e.status().input.is_some());
+        self.hear(e.map(|e| (e.meters(), e.capture())))
+    }
+
+    /// `update` for any input: its meters and recording (None: there's no input).
+    pub fn hear(&mut self, input: Option<(qrs_audio::Meters, &qrs_audio::rt::ring::CaptureRing)>) -> bool {
         let now = Instant::now();
         let dt = self
             .last
@@ -113,7 +119,7 @@ impl Listen {
             self.midi = Some(midi);
             return false;
         }
-        let Some(e) = e.filter(|e| e.status().input.is_some()) else {
+        let Some((m, capture)) = input else {
             self.level_db = -120.0;
             self.peak_db = -120.0;
             self.hold_db = -120.0;
@@ -121,7 +127,6 @@ impl Listen {
             let moving = self.settle(0.0, dt);
             return moving;
         };
-        let m = e.meters();
         self.level_db = db(m.level);
         self.peak_db = db(m.peak);
         if self.peak_db >= self.hold_db || self.hold_at.is_none_or(|t| now - t > Duration::from_millis(1200))
@@ -137,8 +142,8 @@ impl Listen {
         // the note: the tuner's reading (at most 20 times a second, and only with sound)
         if sounding && self.pitch_at.is_none_or(|t| now - t > Duration::from_millis(50)) {
             self.pitch_at = Some(now);
-            let rate = e.capture().rate();
-            if e.capture().latest(&mut self.buf).is_some() {
+            let rate = capture.rate();
+            if capture.latest(&mut self.buf).is_some() {
                 let (hz, clarity) =
                     qrs_analysis::instrument::pitch_for(self.instrument, &mut self.sp, &self.buf, rate);
                 if hz > 0.0 && clarity > 0.85 {

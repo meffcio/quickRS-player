@@ -962,7 +962,10 @@ impl TabView {
             } else {
                 end.min(d.time + 4.0 * 60.0 / 120.0)
             };
-            let nb = lower_bound(&chart.btimes, stop) - lower_bound(&chart.btimes, d.time);
+            // A chart's beat grid can extend past the recording. Count only beats from
+            // this downbeat onwards, so a stop before it gives an empty range.
+            let first = lower_bound(&chart.btimes, d.time);
+            let nb = lower_bound(&chart.btimes[first..], stop);
             out.push(Measure {
                 start: d.time,
                 end: stop.max(d.time + 0.1),
@@ -1614,9 +1617,26 @@ impl TabView {
 
     // -- drawing ----------------------------------------------------------------------------------------------
 
+    /// Each duet pane owns its scroll track, including the space for the follow button.
+    pub(super) fn duet_ui(&mut self, ui: &mut Ui, c: &TabCtx, pane: Rect, second: bool) -> Vec<TabAct> {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+        child.shrink_clip_rect(pane);
+        let mut well = pane.shrink(4.0);
+        well.max.x -= 30.0;
+        let groove = Rect::from_min_size(
+            pos2(well.right() + 10.0, well.top()),
+            egui::vec2(10.0, well.height()),
+        );
+        self.page(&child, c, well, groove, second)
+    }
+
     /// The screen with the rows of tab, the selection's toolbar and caption, and the scrollbar in `groove`.
     /// Returns what was clicked.
     pub fn ui(&mut self, ui: &Ui, c: &TabCtx, well: Rect, groove: Rect) -> Vec<TabAct> {
+        self.page(ui, c, well, groove, false)
+    }
+
+    fn page(&mut self, ui: &Ui, c: &TabCtx, well: Rect, groove: Rect, second: bool) -> Vec<TabAct> {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let chart = c.chart;
@@ -1729,6 +1749,20 @@ impl TabView {
             }
         }
 
+        let first = ((self.scroll_px - (self.top - region.y)) / self.row_h)
+            .floor()
+            .max(0.0) as usize;
+        let last = (((self.scroll_px + region.bottom() - self.top) / self.row_h)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.rows.len() - 1);
+        // P2 can browse independently. Only P1's page selects passages or seeks the song.
+        if second {
+            self.draw_rows(&ctx, &p, c, region, first, last, Some(cur_i), None, hover);
+            self.draw_scrollbar(ui, groove, region, target, true);
+            return acts;
+        }
+
         // the page (P54.18): a click seeks to the beat under it; a drag across it selects, with or without Ctrl (a
         // press on the selection's edge moves that edge); Ctrl+click selects the whole bar; a right-click opens the
         // menu of what can be done there (pick.rs)
@@ -1811,13 +1845,6 @@ impl TabView {
         let hint_up = self.hint.active() && self.sel.is_none() && hover_bar.is_some();
         let ghost = hover_bar.filter(|_| hint_up || ctrl || !(c.playing || c.synth_t.is_some()));
 
-        let first = ((self.scroll_px - (self.top - region.y)) / self.row_h)
-            .floor()
-            .max(0.0) as usize;
-        let last = (((self.scroll_px + region.bottom() - self.top) / self.row_h)
-            .floor()
-            .max(0.0) as usize)
-            .min(self.rows.len() - 1);
         self.draw_rows(&ctx, &p, c, region, first, last, Some(cur_i), ghost, hover);
         // the hint, the first few songs (pick::Hint), over the bar under the pointer; a mark's own line first
         if hint_up
@@ -1832,7 +1859,7 @@ impl TabView {
             self.hint.shown();
         }
         acts.extend(self.draw_sel_buttons(ui, c, well));
-        self.draw_scrollbar(ui, groove, region, target);
+        self.draw_scrollbar(ui, groove, region, target, false);
         acts
     }
 
@@ -2829,7 +2856,7 @@ impl TabView {
 
     /// A sunken groove beside the screen with a raised thumb and an accent mark where the cursor is; when you've
     /// scrolled away, a lock key in its middle goes back to following the cursor. `cursor_scroll` in pixels.
-    fn draw_scrollbar(&mut self, ui: &Ui, groove: PRect, region: PRect, cursor_scroll: f64) {
+    fn draw_scrollbar(&mut self, ui: &Ui, groove: PRect, region: PRect, cursor_scroll: f64, second: bool) {
         let p = ui.painter().clone();
         let th = t();
         if self.max_scroll_px <= 0.0 {
@@ -2850,7 +2877,7 @@ impl TabView {
         let resp = interact(
             ui,
             groove.inflate(ipx(10.0), 0.0).rect(),
-            "tab-scroll",
+            ("tab-scroll", second),
             Sense::click_and_drag(),
         );
         if let Some(pos) = resp.interact_pointer_pos()
@@ -2905,7 +2932,7 @@ impl TabView {
         let lr = widgets::round_button(
             ui,
             lock.rect(),
-            "tab-lock",
+            ("tab-lock", second),
             Icon::Lock,
             16.0,
             RoundKind::Stone,

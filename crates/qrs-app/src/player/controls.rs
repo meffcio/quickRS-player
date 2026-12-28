@@ -1944,7 +1944,7 @@ impl PlayerView {
             [&acts[0], &acts[1], &acts[2]],
         );
         yy += row_h;
-        // the size card's three (the toolbar's Highway size key, P54.6), on their own keys
+        // the size card's three (the toolbar's Highway settings key, P54.6), on their own keys
         let hw = &self.highway;
         let (sp, sz, cam) = (hw.speed, hw.size, hw.camera);
         let rows: [(&str, String, bool, (bool, bool), [&str; 3]); 3] = [

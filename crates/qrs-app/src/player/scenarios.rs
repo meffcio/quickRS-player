@@ -196,6 +196,7 @@ impl H {
             g: 0,
             entry,
             part: "lead".into(),
+            second: None,
             arr,
             lyrics: Vec::new(),
             song: None,
@@ -1453,6 +1454,39 @@ fn continuous_needs_a_range_and_goes_with_it() {
     assert!(h.p.continuous, "a selection is a range for continuous too");
 }
 
+#[test]
+fn switching_to_tab_with_a_trailing_downbeat() {
+    // The recording ends at 66 s, but the grid includes the next bar at 68 s.
+    let mut arr = part();
+    for time in 65..=68 {
+        arr.beats.push(Beat {
+            time: time as f64,
+            measure: if time == 68 { 18 } else { -1 },
+        });
+    }
+    let mut h = H::with_part(|cfg| cfg.set("view_highway", true), arr);
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    assert!(h.p.chart.length < 68.0);
+    for duet in [false, true] {
+        if duet {
+            h.p.join_second(&mut h.st);
+            h.key(Key::F);
+        }
+        draw_at(&mut h, 1458.0, 820.0, 2);
+        h.key(Key::V);
+        draw_at(&mut h, 1458.0, 820.0, 2);
+        assert!(!h.p.hw_on && h.playing());
+        assert_eq!(h.p.second.is_some(), duet);
+        let last = h.p.tab.measure_at(68.0).unwrap();
+        assert_eq!((last.number, last.beats), (18, 1));
+        assert!(last.end > last.start);
+        assert_eq!(h.p.tab.measure_at(64.0).unwrap().beats, 4);
+        h.key(Key::V);
+        assert!(h.p.hw_on);
+    }
+}
+
 /// P37.6b (D135; a plate on the tab since P54.37, D547): the tab's toolbar, drawn at 1100 x 700 and 1440 x 900 (and in full-screen
 /// tab), sits at the top of the tab inside its well.
 #[test]
@@ -2286,7 +2320,7 @@ fn the_teacher_tile_and_its_full_screen_panel() {
         }
         assert!(!h.p.highway.lanes.is_empty());
         for (id, card, open) in &h.p.dock(Page::Highway).cards {
-            assert_eq!(*open, others || *id == DOCK_ID, "{id}");
+            assert_eq!(*open, *id != dock::PART && (others || *id == DOCK_ID), "{id}");
             for lane in &h.p.highway.lanes {
                 assert!(
                     !card.expand(dock::GAP).intersects(*lane),
@@ -4007,4 +4041,94 @@ fn y_switches_the_lyrics_of_the_view_in_front() {
     );
     h.key_with(Key::Y, Modifiers::SHIFT);
     assert!(h.p.hw_lyrics, "Shift Y, the highway's key before");
+}
+
+/// The Part panel in both full screens: a pill at first that leaves the other cards in their place, opened with a click
+/// (the others fold when there's no room for them all), and a click on a part changes to it.
+#[test]
+fn the_full_screens_have_a_part_panel() {
+    use super::dock::{self, PART, Page};
+    for size in [(980.0, 574.0), (1458.0, 820.0), (1600.0, 900.0), (1920.0, 1080.0)] {
+        for page in [Page::Highway, Page::Tab] {
+            let mut h = H::new();
+            h.p.entry.path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../qrs-formats/tests/fixtures/feedpak/extended.feedpak"
+            )
+            .into();
+            let mut bass = h.p.entry.arrangements[0].clone();
+            (bass.name, bass.key) = ("Bass".into(), "bass".into());
+            h.p.entry.arrangements.push(bass);
+            let ctx = h.st.ctx.clone();
+            qrs_ui::text::install(&ctx);
+            h.settle();
+            h.p.transport.pause();
+            (h.p.tab_full, h.p.hw_on) = (true, page == Page::Highway);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let frame = |h: &mut H, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(area),
+                    predicted_dt: 0.1,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+                out.textures_delta.clear();
+                h.p.update(&mut h.st);
+            };
+            let click = |h: &mut H, pos: egui::Pos2| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for events in [
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![button(true)],
+                    vec![button(false)],
+                ] {
+                    frame(h, events);
+                }
+                for _ in 0..12 {
+                    frame(h, vec![]);
+                }
+            };
+            // (until the tab has scrolled to the row being read and the cards have found their corner)
+            for _ in 0..60 {
+                frame(&mut h, vec![]);
+            }
+            let (pill, open) = h.p.dock(page).card(PART).unwrap();
+            assert!(!open, "{size:?} {page:?}: {pill:?}");
+            // the pill never fades a dock that has a clear place without it
+            let sizes: Vec<_> = h.p.dock(page).cards.iter().map(|c| c.1.size()).collect();
+            let hw = dock::hw_spots(h.p.well);
+            let tab = dock::tab_spots(h.p.well, h.p.tab.plate);
+            let (cur, next) = h.p.tab.cur_rows;
+            let (spots, avoid): (&[_], _) = if page == Page::Highway {
+                (&hw, h.p.highway.lanes.clone())
+            } else {
+                (&tab, vec![cur, next])
+            };
+            let without = dock::place_in(spots, &avoid, &sizes[..3], dock::Flow::Row, None);
+            assert_eq!(without.clear, !h.p.dock(page).faded(), "{size:?} {page:?}");
+            if !without.clear {
+                assert!(size.0 < 1000.0, "{size:?} {page:?}");
+                continue;
+            }
+            click(&mut h, pill.center());
+            assert!(dock::is_open(&h.st.config, page, PART), "{size:?} {page:?}");
+            let (card, open) = h.p.dock(page).card(PART).unwrap();
+            assert!(!h.p.dock(page).faded(), "{size:?} {page:?}: {card:?}");
+            if !open {
+                // (no room for it clear of the rows being read, as for the other cards)
+                assert!(page == Page::Tab && size.1 < 1000.0, "{size:?}");
+                continue;
+            }
+            let key = ctx.read_response(egui::Id::new(("p1_part", 1_usize))).unwrap();
+            click(&mut h, key.rect.center());
+            assert_eq!(h.p.part_key, "bass", "{size:?} {page:?}");
+            assert!(h.p.tab_full);
+        }
+    }
 }

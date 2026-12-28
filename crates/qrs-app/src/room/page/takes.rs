@@ -40,8 +40,13 @@ fn gap(cx: &Cx) -> f32 {
     cx.n(6.0, 14.0)
 }
 
+/// (The loop, Record and the takes are of the first player's guitar: Player 2's room has none of them.)
+///
 /// How wide the three keys are (the last take is there when there's room for it too).
 pub(super) fn width(page: &Page, cx: &Cx) -> f32 {
+    if cx.room.second() {
+        return 0.0;
+    }
     loop_w(cx) + rec_w(cx) + parts::key_w(cx.ctx(), &takes_words(page), Mark::None) + 2.0 * gap(cx)
 }
 
@@ -57,6 +62,9 @@ fn rec_w(cx: &Cx) -> f32 {
 }
 
 pub(super) fn draw(page: &mut Page, cx: &mut Cx, r: Rect) -> Option<Ask> {
+    if cx.room.second() {
+        return None;
+    }
     let mut ask = None;
     let h = parts::key_h();
     let y = r.center().y - 0.5 * h;

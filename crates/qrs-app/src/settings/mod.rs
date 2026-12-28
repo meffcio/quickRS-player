@@ -16,7 +16,8 @@
 //!     Library   song folders (add, remove, RS's dlc folder or not), rescan, the song list, RS's keys
 //!               (folded once found); fold: the recordings folders
 //!     About     this version and its updates, report a bug, the first-time setup again, Reset all settings…
-//!     Experimental   what's off until asked for (`crate::experimental`): difficulty levels, the Teacher card
+//!     Experimental   what's off until asked for (`crate::experimental`): difficulty levels, the Teacher card, two
+//!                    players (while that's on, a page of its own after Tone: `two.rs`)
 //!
 //! P62.11 (D1107): Experimental, a card on Display before, is a page, the last.
 //! P62.7 (D1103): the Widget is a page again, the tuner's face is chosen on Display, and each page has a symbol.
@@ -58,6 +59,7 @@ mod setup;
 mod timing;
 mod tone;
 mod turbobox;
+mod two;
 mod updates;
 mod widget;
 
@@ -102,9 +104,9 @@ use crate::library::wheel_notches;
 use crate::player::{PlayerView, tiles};
 use crate::state::AppState;
 
-/// The pages in the panel: (id, name, hint).
-pub fn sections() -> &'static [(&'static str, &'static str, &'static str)] {
-    nav::pages()
+/// The pages there are: (id, name, hint).
+pub fn sections() -> Vec<(&'static str, &'static str, &'static str)> {
+    nav::shown(true)
 }
 
 /// The Sound page's id (the guided setup and the level tool run there).
@@ -239,6 +241,13 @@ pub struct SettingsView {
     pub first_setup_at: Option<String>,
     /// Closed to open the amp room (Settings › Tone's "Open the amp room", D138).
     pub open_room: bool,
+    /// ...Player 2's.
+    pub open_room_second: bool,
+    /// Two players are on: their page is in the list.
+    two: bool,
+    /// Player 2's level, and the inputs of their list as drawn (`p2input:i` indexes them).
+    second_level: Option<f32>,
+    second_inputs: Vec<crate::duet::Selection>,
     /// The folds open (P35.5).
     folds: nav::Folds,
     /// The page's controls as last drawn: what the keyboard cursor walks (`cursor.rs`, P61.19).
@@ -319,6 +328,10 @@ pub fn page_intro(section: &str) -> (&'static str, &'static str) {
             "About",
             "This version, updates, reporting a bug and running the first-time setup again.",
         ),
+        crate::duet::PAGE => (
+            "Two players",
+            "A second guitar beside yours: its input, its sound, and how the two share a song.",
+        ),
         "experimental" => (
             "Experimental",
             "Features still being worked on. Off until you turn them on, and they may change.",
@@ -386,6 +399,10 @@ impl SettingsView {
             first_setup: false,
             first_setup_at: None,
             open_room: false,
+            open_room_second: false,
+            two: false,
+            second_level: None,
+            second_inputs: Vec::new(),
             folds: nav::Folds::default(),
             rows: Vec::new(),
             named: None,
@@ -590,6 +607,13 @@ impl SettingsView {
             self.scroll_to = Some("tuner");
             return;
         }
+        if section == "players_duet" {
+            // (the screenshots: the foot of Two players)
+            self.section = crate::duet::PAGE;
+            self.scroll = 0.0;
+            self.scroll_to = Some("duet");
+            return;
+        }
         if let Some(s) = nav::resolve(section) {
             self.section = s;
             self.scroll = 0.0;
@@ -604,7 +628,7 @@ impl SettingsView {
 
     /// Tab, Ctrl+Up / Down: the page `by` on.
     fn turn(&mut self, by: i32) {
-        self.section = nav::step(self.section, by);
+        self.section = nav::step(self.section, by, self.two);
         self.scroll = 0.0;
         self.screen_sync = None; // (the Screen tool's click stops)
         self.leave_page();
@@ -1003,6 +1027,13 @@ impl SettingsView {
                 self.say(format!("Master volume {}", crate::volume::pct(v)));
                 self.changed(st, player);
             }
+            "p2input" | "p2ch" | "p2hear" | "p2tone" | "p2layout" | "p2room" | "p2vol" | "setp2vol"
+            | "pan" | "setpan" | "p2pan" | "setp2pan" => {
+                self.two_act(st, verb, arg);
+                if !verb.starts_with("set") {
+                    self.changed(st, player);
+                }
+            }
             "tone" | "tonesongs" | "tonecycle" => {
                 if let Some(p) = player.as_deref_mut() {
                     p.rack.board_commit(st);
@@ -1057,6 +1088,11 @@ impl SettingsView {
                 format!("Reset {name} to defaults?"),
                 "String colours, notation, the cards and their order, the highway (background, note size, colours, \
                  box size), the Note card and the tuner's face. Kept: the theme.",
+            ),
+            crate::duet::PAGE => (
+                format!("Reset {name} to defaults?"),
+                "Player 2's input back to Automatic, their volume, both guitars back to the centre and a window each. \
+                 Kept: their tone and their rig.",
             ),
             "experimental" => (
                 format!("Reset {name} to defaults?"),
@@ -1151,6 +1187,13 @@ impl SettingsView {
         draw: bool,
     ) {
         self.song_open = player.is_some();
+        self.two = crate::duet::enabled(&st.config);
+        self.search.two = self.two;
+        if !self.two && self.section == crate::duet::PAGE {
+            self.section = "experimental"; // (its switch is there)
+        }
+        let menu = st.second_menu.as_ref().and_then(|m| m.level);
+        self.second_level = player.as_deref().and_then(PlayerView::second_level).or(menu);
         // the keys' actions first, so the page drawn (and the cursor's table) is up to date with them
         for a in std::mem::take(&mut self.acts) {
             self.act(st, player.as_deref_mut(), &a);
@@ -1163,7 +1206,8 @@ impl SettingsView {
         }
         // the meters move (Sound, the guide, Timing's tools): 25 frames a second there, and just after a click or a
         // key anywhere; else twice a second for the device lights (a text field's caret asks for its own; D632)
-        let meters = self.section == sound_id() || self.section == "timing" || self.setup.is_some();
+        let meters =
+            matches!(self.section, nav::SOUND | "timing" | crate::duet::PAGE) || self.setup.is_some();
         let busy = meters
             || crate::repaint::since_input() < crate::repaint::AFTER_INPUT
             || self
@@ -1276,8 +1320,14 @@ impl SettingsView {
             Some(right - head.min.x - nav_w - px(48.0)),
         );
         // the pages, each with its hint under its name
-        let n = sections().len() as f32;
-        let row_h = px(56.0);
+        let pages = nav::shown(self.two);
+        let n = pages.len() as f32;
+        let mut row_h = px(56.0);
+        if self.two {
+            // (one more than there's always been: closer together where the window is low)
+            let room = panel.max.y - pad - head.max.y - px(44.0) - (n - 1.0) * px(6.0);
+            row_h = snap(room / n).clamp(px(36.0), row_h);
+        }
         let nav = Rect::from_min_size(
             pos2(head.min.x, head.max.y + px(24.0)),
             vec2(nav_w, 2.0 * px(10.0) + n * row_h + (n - 1.0) * px(6.0)),
@@ -1285,7 +1335,7 @@ impl SettingsView {
         paint::well(&p, nav, 22.0);
         self.dock = Some((pos2(nav.min.x, panel.max.y - pad), nav_w));
         let mut y = nav.min.y + px(10.0);
-        for &(key, label, hint) in sections() {
+        for (key, label, hint) in pages {
             let r = Rect::from_min_size(pos2(nav.min.x + px(10.0), y), vec2(nav.width() - px(20.0), row_h));
             // (the results come from every page: none is lit while they're up, R2 M13)
             let on = key == self.section
@@ -1398,6 +1448,7 @@ impl SettingsView {
                             "widget" => self.draw_widget_card(&mut child, st, body, body.min.y),
                             "about" => self.draw_about(&mut child, st, body),
                             "experimental" => self.draw_experimental(&child, st, body),
+                            crate::duet::PAGE => self.draw_two(&child, st, body),
                             _ => self.draw_library(&mut child, st, body),
                         }
                     }
@@ -1545,7 +1596,7 @@ impl SettingsView {
     /// default). Returns the y under it.
     fn reset_link(&mut self, ui: &Ui, st: &AppState, body: Rect, y: f32) -> f32 {
         let ctx = ui.ctx().clone();
-        let Some(&(page, name, _)) = sections().iter().find(|p| p.0 == self.section) else {
+        let Some((page, name, _)) = sections().into_iter().find(|p| p.0 == self.section) else {
             return y;
         };
         // (About's is Reset all, on the page itself)
@@ -1924,7 +1975,11 @@ impl SettingsView {
             self.slider = Some(kind);
             if let Some(pos) = resp.interact_pointer_pos() {
                 let u = ((pos.x - groove.min.x) / groove.width().max(1.0)).clamp(0.0, 1.0);
-                let v = if kind == "gvol" { 2.0 * u } else { u };
+                let v = if matches!(kind, "gvol" | "p2vol") {
+                    2.0 * u
+                } else {
+                    u
+                };
                 self.acts.push(format!("set{kind}:{v}"));
             }
         } else if self.slider == Some(kind) {
@@ -1932,7 +1987,13 @@ impl SettingsView {
             self.acts.push("saveconfig".into());
         }
         let hot = self.slider == Some(kind);
-        widgets::slider(&p, groove, u, None, 28.0, hot, None);
+        // (a guitar's place between the speakers: from the middle, where a double click puts it)
+        let pan = kind.ends_with("pan");
+        if pan && resp.double_clicked() {
+            self.acts.push(format!("set{kind}:0.5"));
+            self.acts.push("saveconfig".into());
+        }
+        widgets::slider(&p, groove, u, pan.then_some(0.5), 28.0, hot, None);
         let h = groove.max.y + knob_r - y;
         // (← → a step: the picture's 5 ms, the boost's half dB, a tenth of a volume)
         let (minus, plus) = match kind {

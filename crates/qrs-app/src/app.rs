@@ -336,6 +336,8 @@ pub struct QuickRs {
     pub home: HomeView,
     pub loading: Option<Loading>,
     pub player: Option<PlayerView>,
+    /// Player 2's guitar outside a song.
+    menu_guitar: crate::player::MenuGuitar,
     /// The settings panel, floating over the page it was opened from.
     pub settings: Option<SettingsView>,
     /// The page Settings was on when last closed: where F2 and the gear open it (P61.12).
@@ -542,6 +544,7 @@ impl QuickRs {
             home: HomeView::default(),
             loading: None,
             player: None,
+            menu_guitar: Default::default(),
             settings: None,
             settings_page: crate::settings::nav::SOUND,
             room: None,
@@ -677,6 +680,7 @@ impl QuickRs {
             match r {
                 Req::Fullscreen => toggle_fullscreen(ctx),
                 Req::Play { g, part } => self.open_song(g, &part),
+                Req::Duet { g, part, second } => self.open_parts(g, &part, Some(second)),
                 Req::Open { g, part } => {
                     self.open_song(g, &part);
                     self.open_paused = true;
@@ -751,6 +755,10 @@ impl QuickRs {
     }
 
     pub fn open_song(&mut self, g: usize, part: &str) {
+        self.open_parts(g, part, None);
+    }
+
+    fn open_parts(&mut self, g: usize, part: &str, second: Option<String>) {
         self.state.previewer.stop();
         // (you chose: a song waiting to be resumed after a long scan no longer opens over it, round 2 L7)
         (self.resume_song, self.resume_at, self.resume_room) = (None, None, false);
@@ -769,6 +777,7 @@ impl QuickRs {
             rate,
             &self.state.userdata,
             crate::experimental::levels(&self.state.config),
+            second,
         ));
     }
 
@@ -921,6 +930,7 @@ impl QuickRs {
             self.backdrop.draw(ui.painter(), rect);
             if let Some(p) = &mut self.player {
                 p.update(&mut self.state);
+                p.second_window(&ctx, &mut self.state, p.draw_now(), false);
             }
             true
         } else {
@@ -944,8 +954,10 @@ impl QuickRs {
             if s.closed {
                 let setup = s.first_setup;
                 let at = s.first_setup_at.take();
-                if s.open_room {
-                    self.open_room(); // (which closes Settings: Back opens this page of it again)
+                if s.open_room || s.open_room_second {
+                    // (which closes Settings: Back opens this page of it again)
+                    let second = s.open_room_second;
+                    self.open_room_of(second);
                 } else {
                     self.close_settings();
                 }
@@ -1068,6 +1080,7 @@ impl QuickRs {
             self.backdrop.draw(ui.painter(), rect);
             if let Some(p) = &mut self.player {
                 p.update(&mut self.state);
+                p.second_window(&ctx, &mut self.state, p.draw_now(), false);
             }
             true
         } else {
@@ -1578,6 +1591,37 @@ impl eframe::App for QuickRs {
                 }
             }
         }
+        let engine = self.state.audio.as_ref().map(|a| a.engine.clone());
+        // (Player 2: in a song's duet its own rig, elsewhere the menus'; the amp room when it's theirs plays through it)
+        let room = self.room.as_ref().and_then(|r| r.second_tone());
+        let in_duet = self.player.as_ref().is_some_and(|p| p.has_second());
+        if let Some(e) = &engine {
+            // (Player 1's place between the speakers is for a duet: alone they are heard as ever)
+            let pan = if in_duet {
+                crate::duet::pan(&self.state.config, false)
+            } else {
+                0.0
+            };
+            e.set_guitar_pan(pan);
+        }
+        let menu_room = room.clone().filter(|_| !in_duet);
+        self.state.second_menu =
+            self.menu_guitar
+                .update(&self.state, engine.as_deref(), self.player.is_some(), menu_room);
+        if self.room.is_some() || in_duet {
+            let heard = match &mut self.player {
+                Some(p) if in_duet => p.second_room(&self.state, room),
+                _ => self.menu_guitar.heard(),
+            };
+            if let Some(r) = &mut self.room {
+                r.set_heard(&self.state.config, heard);
+            }
+        }
+        if let Some(s) = &self.state.second_menu {
+            // (a still page is drawn 4 times a second at most: connecting shouldn't wait for the mouse)
+            let ms = if s.level.is_some() { 1000 } else { 100 };
+            crate::repaint::request_after(&ctx, std::time::Duration::from_millis(ms));
+        }
         match self.screen {
             #[cfg(feature = "shots")]
             Screen::Gallery => self.gallery.ui(ui, rect),
@@ -1588,8 +1632,8 @@ impl eframe::App for QuickRs {
                     self.setup_frame(ui, rect);
                 } else if self.settings.is_some() {
                     self.settings_frame(ui, rect);
-                } else if self.room.as_ref().is_some_and(|r| r.song) {
-                    // (the room over the song that opened it)
+                } else if self.room.as_ref().is_some_and(|r| r.song || r.second()) {
+                    // (the room over the song that opened it; Player 2's, wherever it was opened)
                     self.room_frame(ui, rect);
                 } else if let Some(p) = &mut self.player {
                     #[cfg(feature = "shots")]

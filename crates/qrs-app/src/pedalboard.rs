@@ -894,7 +894,7 @@ pub fn level_chosen_here(v: &Value, b: &Board) -> Option<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
 
@@ -909,9 +909,9 @@ mod tests {
         RigTone::from_json(&v).unwrap()
     }
 
-    #[test]
-    fn a_song_rig_follows_the_chart_and_keeps_edits() {
-        let mut arr = Arrangement::new("Lead");
+    /// A part that starts clean, is distorted from 30 to 60 s and ends clean.
+    pub(crate) fn toned(name: &str) -> Arrangement {
+        let mut arr = Arrangement::new(name);
         arr.rig = vec![
             tone("Song_clean", "CLEAN", "Amp_TW22"),
             tone("Song_dist", "DISTORTION", "Amp_MarshallJCM800"),
@@ -927,6 +927,12 @@ mod tests {
                 name: "Song_clean".into(),
             },
         ];
+        arr
+    }
+
+    #[test]
+    fn a_song_rig_follows_the_chart_and_keeps_edits() {
+        let arr = toned("Lead");
         let dir = std::env::temp_dir().join(format!("qrs-rig-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut ud = UserData::load(dir.join("userdata.json"));

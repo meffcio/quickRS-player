@@ -18,6 +18,19 @@ pub const PAGES: [(&str, &str, &str); 8] = [
     ("experimental", "Experimental", "features to try"),
 ];
 
+/// The page of the switch "Two players" on Experimental: listed after Tone while that's on, and nowhere while it's off.
+pub const TWO: (&str, &str, &str) = (crate::duet::PAGE, "Two players", "guitar, sound, screen");
+
+/// The pages in the list now.
+pub fn shown(two: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut v = pages().to_vec();
+    if two {
+        let at = v.iter().position(|p| p.0 == "tone").map_or(v.len(), |i| i + 1);
+        v.insert(at, TWO);
+    }
+    v
+}
+
 /// A page's symbol in the side list (P62.7, D1103).
 pub fn icon(page: &str) -> Icon {
     match page {
@@ -28,6 +41,7 @@ pub fn icon(page: &str) -> Icon {
         "widget" => Icon::Widget,
         "library" => Icon::Records,
         "experimental" => Icon::Flask,
+        crate::duet::PAGE => Icon::Music,
         _ => Icon::Info,
     }
 }
@@ -64,7 +78,7 @@ pub fn resolve(id: &str) -> Option<&'static str> {
         "nam" | "captures" | "tone3000" | "nam_setup" => "tone",
         x => x,
     };
-    pages().iter().find(|p| p.0 == id).map(|p| p.0)
+    shown(true).iter().find(|p| p.0 == id).map(|p| p.0)
 }
 
 /// Asked for in a page's place by the routes that name none (F2, Home's gear and Settings keys): the page last shown
@@ -75,8 +89,8 @@ pub const LAST: &str = "";
 pub const SOUND: &str = "sound";
 
 /// The page `by` pages on from `cur` (wrapping round).
-pub fn step(cur: &str, by: i32) -> &'static str {
-    let list = pages();
+pub fn step(cur: &str, by: i32, two: bool) -> &'static str {
+    let list = shown(two);
     let n = list.len() as i32;
     let i = list.iter().position(|p| p.0 == cur).unwrap_or(0) as i32;
     list[(i + by).rem_euclid(n) as usize].0
@@ -162,7 +176,7 @@ mod tests {
         assert_eq!(resolve(LAST), None);
         assert_eq!(pages_for(false).len(), 8);
         assert_eq!(resolve("notewidget"), Some("widget"));
-        assert_eq!(step("about", 1), "experimental");
+        assert_eq!(step("about", 1, false), "experimental");
         // NAM's old page opens the page it's on now
         assert_eq!(resolve("nam"), Some("tone"));
         assert_eq!(resolve("captures"), Some("tone"));
@@ -178,10 +192,15 @@ mod tests {
 
     #[test]
     fn pages_step_round() {
-        assert_eq!(step("sound", 1), "timing");
+        assert_eq!(step("sound", 1, false), "timing");
         let last = pages().last().unwrap().0;
-        assert_eq!(step("sound", -1), last);
-        assert_eq!(step(last, 1), "sound");
+        assert_eq!(step("sound", -1, false), last);
+        assert_eq!(step(last, 1, false), "sound");
+        // (Player 2's page is in the round only while they're on)
+        assert_eq!(step("tone", 1, false), "display");
+        assert_eq!(step("tone", 1, true), TWO.0);
+        assert_eq!(shown(false), pages());
+        assert!(PAGES.iter().all(|p| icon(p.0) != icon(TWO.0)));
     }
 
     #[test]

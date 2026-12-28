@@ -203,6 +203,9 @@ fn open_all(h: &mut H) {
     // (a change on Display and on Experimental, so that their resets can be pressed)
     c.set("hw_fret_numbers", "off");
     c.set(crate::experimental::LEVELS, true);
+    // (and Player 2 on, off their defaults)
+    c.set(crate::duet::ON_KEY, true);
+    c.set(crate::duet::VOL_KEY, 0.8);
     crate::tones::store(c, &crate::tones::spec_for(c, "clean"));
     let music = h.st.data.root.join("music");
     h.st.dirs = vec![music];
@@ -438,6 +441,39 @@ fn experimental_by_keys_alone() {
 }
 
 #[test]
+fn two_players_by_keys_alone() {
+    walk_page(crate::duet::PAGE);
+}
+
+#[test]
+fn player_two_is_nowhere_while_they_are_off() {
+    let mut h = H::new(crate::duet::PAGE);
+    h.draw();
+    assert_eq!(h.v.section, "experimental");
+    let said = |h: &H| h.words.iter().filter(|w| w.contains("layer 2")).count();
+    for (page, ..) in nav::pages().iter().copied() {
+        h.v.show(page);
+        h.draw();
+        assert_eq!(said(&h), 0, "{page}");
+        assert!(
+            !h.v.rows
+                .iter()
+                .any(|r| r.key.contains("p2") || r.key.ends_with("pan"))
+        );
+    }
+    h.v.search.set("player 2".into());
+    assert_eq!(h.v.search.hits.len(), 1, "only the switch itself");
+    h.v.search.close();
+    h.st.config.set(crate::duet::ON_KEY, true);
+    h.v.show(crate::duet::PAGE);
+    h.draw();
+    assert_eq!(h.v.section, crate::duet::PAGE);
+    assert!(said(&h) > 0);
+    h.v.search.set("player 2".into());
+    assert!(h.v.search.hits.len() > 3);
+}
+
+#[test]
 fn the_cursor_scrolls_its_row_clear_on_a_small_window() {
     let mut h = H::new("display");
     h.size = SMALL;
@@ -636,6 +672,7 @@ fn every_result_rings_its_own_row_or_none() {
                 h.st.config.set("volume_master", 0.4);
                 h.st.config.set("show_fingers", false);
             }
+            h.st.config.set(crate::duet::ON_KEY, e.page == crate::duet::PAGE);
             h.v.go_to(&format!("{i}:key"));
             h.draw();
             assert_eq!(h.v.section, e.page, "{}", e.name);
@@ -692,6 +729,7 @@ fn every_label_finds_its_own_setting_first() {
         ("string spacing", "Tab size"),
         ("note size", "Note size on the highway"),
         ("highway size", "Note size on the highway"),
+        ("highway settings", "Note size on the highway"),
         ("note speed", "Note speed on the highway"),
         ("camera", "Camera on the highway"),
         ("note boxes", "Highway note boxes"),

@@ -36,6 +36,7 @@ mod downloads;
 mod drawn;
 #[cfg(feature = "shots")]
 mod drive;
+mod duet;
 mod endsession;
 mod experimental;
 #[cfg(feature = "shots")]

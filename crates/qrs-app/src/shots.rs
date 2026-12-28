@@ -148,7 +148,7 @@ impl Shots {
         }
         // the Python app's shots (tools/parity/py_shots.py), in its order and with its names, then quickRS's own
         let mid = ThemeName::Midnight;
-        let py: [(&str, Page); 43] = [
+        let py: [(&str, Page); 45] = [
             ("00_home", Page::Home),
             ("01_library", Page::Library),
             ("02_library_selected", Page::LibrarySelected),
@@ -183,6 +183,8 @@ impl Shots {
             ("20_settings_display", Page::Settings("display")),
             ("20_settings_practice", Page::Settings("practice")),
             ("20_settings_library", Page::Settings("library")),
+            ("20_settings_players", Page::Settings(crate::duet::PAGE)),
+            ("20_settings_players_duet", Page::Settings("players_duet")),
             ("30_results", Page::Results),
             ("31_results_practice", Page::PlayerAt("results_practice")),
             ("31b_results_offer", Page::PlayerAt("results_offer")),
@@ -195,7 +197,7 @@ impl Shots {
             ("31i_results_gap", Page::PlayerAt("results_gap")),
             ("32_no_audio", Page::PlayerAt("no_audio")),
         ];
-        let own: [(&str, Page, ThemeName); 223] = [
+        let own: [(&str, Page, ThemeName); 224] = [
             // (P61 R2: a new best at full speed; Home with no songs at all)
             ("31j_results_best", Page::PlayerAt("results_best"), mid),
             ("00e_home_empty", Page::Lib("home_empty"), mid),
@@ -657,6 +659,7 @@ impl Shots {
             ("93c_home_amp_hover", Page::HomeAmp("hover"), ThemeName::Graphite),
             // the amp room: its look is one in every theme (its states are 96_page_...)
             ("94_room", Page::Room("page_ready"), ThemeName::Graphite),
+            ("94_room_player2", Page::Room("player2"), ThemeName::Graphite),
             // recording what you hear (P23.9): the room and the player while recording, paused, saved (the player); the folders
             (
                 "95_room_recording",
@@ -931,6 +934,8 @@ impl Shots {
                 ("13u_tab_full_teacher_folded", "tab_full_teacher_folded"),
                 ("13u_hw_full_teacher", "hw_full_teacher"),
                 ("13u_hw_full_teacher_folded", "hw_full_teacher_folded"),
+                ("13u_hw_full_part", "hw_full_part"),
+                ("13u_tab_full_part", "tab_full_part"),
             ] {
                 plan.push(Shot {
                     name: if th == mid {
@@ -1097,6 +1102,18 @@ impl Shots {
             };
             let mut shots = vec![
                 ("30c_results_closed", Page::PlayerAt("results_closed")),
+                ("03b_picker_duet", Page::Lib("picker_duet")),
+                ("30d_results_duet", Page::PlayerAt("results_duet")),
+                ("30e_duet_audio", Page::PlayerAt("duet_audio")),
+                ("30e_duet_stacked", Page::PlayerAt("duet_stacked")),
+                ("30e_duet_side", Page::PlayerAt("duet_side")),
+                ("30f_duet_window_size", Page::PlayerAt("duet_window_size")),
+                ("30f_duet_window_tab_size", Page::PlayerAt("duet_window_tab_size")),
+                ("30f_duet_window", Page::PlayerAt("duet_window")),
+                ("30f_duet_window_lyrics", Page::PlayerAt("duet_window_lyrics")),
+                ("30f_duet_window_open", Page::PlayerAt("duet_window_open")),
+                ("30f_duet_window_tab", Page::PlayerAt("duet_window_tab")),
+                ("30f_duet_window_audio", Page::PlayerAt("duet_window_audio")),
                 ("99_header_transpose", Page::Player),
                 ("99b_header_transpose_up2", Page::PlayerAt("transpose2")),
             ];

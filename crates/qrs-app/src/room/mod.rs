@@ -41,7 +41,7 @@ use qrs_library::Config;
 
 use crate::listen::Listen;
 use crate::pedalboard as pb;
-use crate::player::board::{Pick, Rack, SongCtx, Trial};
+use crate::player::board::{Pick, Rack, Second, SongCtx, Trial};
 use crate::soundlinks;
 use crate::state::AppState;
 use page::Page;
@@ -120,6 +120,8 @@ pub struct RoomView {
     pub door: door::Door,
     /// A song asked for, to try this rig over: the app opens it.
     pub want_song: Option<WantSong>,
+    /// The other player's room is asked for: the app opens it (true: Player 2's).
+    pub want_player: Option<bool>,
     /// Where the TONE3000 badge goes this frame, and how wide: the foot of the page's list.
     pub t3k_at: Option<(Pos2, f32)>,
     /// Its units' pictures: being made since then, or done (`coming`).
@@ -159,6 +161,50 @@ impl RoomView {
         v
     }
 
+    /// Player 2's room: the same, on their own rig, volume and input (`Config::second`).
+    pub fn open_second(st: &mut AppState) -> RoomView {
+        RoomView::for_second(st, |st| {
+            let mut v = RoomView::bare(st);
+            v.rack.engine = None;
+            v.rack.second = Some(Second {
+                tone: ToneSpec::Board {
+                    board: pb::my_board(&st.config),
+                },
+                heard: None,
+                trim_db: 0.0,
+            });
+            v.page = Some(Page::open(&mut v, st));
+            v
+        })
+    }
+
+    /// Do it with Player 2's keys of the config in place of Player 1's, and put those back whatever happens.
+    fn for_second<T>(st: &mut AppState, f: impl FnOnce(&mut AppState) -> T) -> T {
+        let was = std::mem::replace(&mut st.config.second, true);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st)));
+        st.config.second = was;
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// It's Player 2's room.
+    pub fn second(&self) -> bool {
+        self.rack.second.is_some()
+    }
+
+    /// What Player 2 plays through in their room (None: it's Player 1's).
+    pub fn second_tone(&self) -> Option<ToneSpec> {
+        self.rack.second.as_ref().map(|s| s.tone.clone())
+    }
+
+    /// Player 2's input, for their room.
+    pub fn set_heard(&mut self, cfg: &Config, heard: Option<crate::duet::Heard>) {
+        if let Some(s) = &mut self.rack.second {
+            let trim = |h: &crate::duet::Heard| crate::calibrate::load(cfg, &h.input.0).trim_db;
+            s.trim_db = heard.as_ref().map_or(0.0, trim);
+            s.heard = heard;
+        }
+    }
+
     /// The room over a song (D102): the song's tones beside your rigs, the tone the player had playing, or the rig that was
     /// on trial there. What sounded goes on sounding (P63.7).
     pub fn open_song(
@@ -183,7 +229,7 @@ impl RoomView {
         let mut rack = Rack::new(engine.clone());
         rack.board.pick = Some(Pick::Mine);
         rack.board.in_room = true;
-        if let Some(e) = &engine {
+        if let Some(e) = engine.as_ref().filter(|_| !st.config.second) {
             // (as your own setting has it: never switched on over your choice, and a microphone, heard through the
             // speakers it feeds back, only if you've turned its sound on)
             e.set_monitor(st.monitor_on());
@@ -206,6 +252,7 @@ impl RoomView {
             came: None,
             door: door::Door::default(),
             want_song: None,
+            want_player: None,
             t3k_at: None,
             pictures: Pictures::Unasked,
         }
@@ -220,6 +267,19 @@ impl RoomView {
         out.unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 
+    /// The same with the settings of the player whose room it is.
+    fn on_page_with<T>(
+        &mut self,
+        st: &mut AppState,
+        f: impl FnOnce(&mut Page, &mut RoomView, &mut AppState) -> T,
+    ) -> T {
+        if self.second() {
+            RoomView::for_second(st, |st| self.on_page(|page, room| f(page, room, st)))
+        } else {
+            self.on_page(|page, room| f(page, room, st))
+        }
+    }
+
     /// What the song goes on with (`pick_back`).
     pub fn song_pick(&self) -> Option<Pick> {
         crate::app::app_doors::pick_back(self.came, self.rack.board.pick)
@@ -232,7 +292,7 @@ impl RoomView {
 
     /// A recording made here is finished.
     pub fn recorded(&mut self, st: &mut AppState) {
-        self.on_page(|page, _| page.recorded(st));
+        self.on_page_with(st, |page, _, st| page.recorded(st));
     }
 
     /// It's being left: its lamps go down.
@@ -243,27 +303,33 @@ impl RoomView {
     /// Settings closed over the room (P61.12, D939): the rig goes on playing. A tone picked there is what's heard once
     /// the room is left. Hear guitar stays as you left it: never switched on here.
     pub fn settings_closed(&mut self, st: &mut AppState) {
-        self.on_page(|page, room| page.settings_closed(room, st));
+        self.on_page_with(st, |page, room, st| page.settings_closed(room, st));
     }
 
     /// Leave: the edits kept, the room's state saved, the engine back on the tone outside songs, Hear guitar as you
     /// last set it (for the input there is now: it may have changed while you were here).
     pub fn leave(&mut self, st: &mut AppState) {
-        self.on_page(|page, room| page.leave(room, st));
+        self.on_page_with(st, |page, room, st| page.leave(room, st));
     }
 
     /// All your gear, found on a capture by its name (the downloads card's Open the amp room, P38.3).
     pub fn show_capture(&mut self, st: &mut AppState, name: &str) {
-        self.on_page(|page, room| page.show_capture(room, st, name));
+        self.on_page_with(st, |page, room, st| page.show_capture(room, st, name));
     }
 
     /// Hear guitar is off: the room is silent.
     fn hear_off(&self, st: &AppState) -> bool {
+        if self.second() {
+            return !crate::duet::amp_now(st).on;
+        }
         self.rack.engine().map_or(!st.monitor_on(), |e| !e.monitor())
     }
 
     /// Hear guitar on or off from the room, and what to say of it.
     fn toggle_hear(&mut self, st: &mut AppState) -> Option<String> {
+        if self.second() {
+            return Some(crate::duet::toggle_heard(st));
+        }
         let e = self.rack.engine().cloned()?;
         let said = st.toggle_monitor(&e);
         st.save_config();
@@ -271,7 +337,7 @@ impl RoomView {
     }
 
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
-        self.on_page(|page, room| page.event(room, st, ev));
+        self.on_page_with(st, |page, room, st| page.event(room, st, ev));
     }
 
     /// Just opened, with its units' pictures being made on other threads (D1068): don't draw it yet, but the page it
@@ -299,7 +365,7 @@ impl RoomView {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect) {
-        self.on_page(|page, room| page.ui(room, ui, st, area));
+        self.on_page_with(st, |page, room, st| page.ui(room, ui, st, area));
     }
 
     /// Screenshot mode: the page in the state `what` (`page::shots::ALL`).

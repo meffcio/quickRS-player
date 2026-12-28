@@ -26,6 +26,7 @@ use crate::rt::input::{InputConfig, InputSide, MonitorSink};
 use crate::rt::onset::Onset;
 use crate::rt::output::{Cushion, MonitorSource, OutputSide, OutputState};
 use crate::rt::record::RecordTap;
+use crate::rt::second::{CaptureSide, SecondCapture, SecondInput};
 use crate::rt::{
     Clip, Duplex, InCmd, LinearResampler, OutCmd, RiffAt, Shared, StretchBuffer, ToneFade, ToneProcessor,
     Trash,
@@ -57,7 +58,7 @@ impl Default for Route {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InputRoute {
     pub device: DeviceId,
     /// Guitar channel (0-based; -1 mixes all).
@@ -139,6 +140,7 @@ struct Persist {
     speed: f64,
     song_gain: f32,
     song_level: f32,
+    guitar_pan: f32,
     guitar_gain: f32,
     master_gain: f32,
     monitor: bool,
@@ -170,6 +172,7 @@ impl Default for Persist {
             song_gain: 0.8,
             song_level: 1.0,
             guitar_gain: 0.8,
+            guitar_pan: 0.0,
             master_gain: 1.0,
             monitor: true,
             channel: 0,
@@ -482,8 +485,22 @@ impl PosGuard {
 /// How long a seek may wait for the audio thread before the clock is believed again (a lost queue, no device).
 const SEEK_WAIT: Duration = Duration::from_millis(300);
 
+/// Device negotiation runs on the control thread, never in the window drawing the highway.
+pub struct PendingSecond(Receiver<Result<SecondCapture, String>>);
+
+impl PendingSecond {
+    pub fn poll(&self) -> Option<Result<SecondCapture, String>> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("Audio engine stopped".into())),
+        }
+    }
+}
+
 enum Msg {
     Open(Route),
+    Second(InputRoute, bool, f32, Sender<Result<SecondCapture, String>>),
     Shutdown,
 }
 
@@ -889,6 +906,20 @@ impl Engine {
     pub fn set_guitar_gain(&self, g: f32) {
         self.set(|c| c.persist.guitar_gain = g);
         self.out(OutCmd::GuitarGain(g));
+    }
+
+    /// Balance the live guitar, heard and recorded, from left (-1) to right (1).
+    pub fn set_guitar_pan(&self, pan: f32) {
+        let pan = pan.clamp(-1.0, 1.0);
+        self.set(|c| c.persist.guitar_pan = pan);
+        self.out(OutCmd::GuitarPan(pan));
+    }
+
+    /// Connect the second player's guitar (a spare channel, or a separate capture device) to the song and output.
+    pub fn second_input(&self, input: InputRoute, bass: bool, floor: f32) -> PendingSecond {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = self.inner.tx.send(Msg::Second(input, bass, floor, tx));
+        PendingSecond(rx)
     }
 
     pub fn guitar_gain(&self) -> f32 {
@@ -1570,6 +1601,9 @@ struct Running {
     output: Option<Box<dyn Stream>>,
     input: Option<Box<dyn Stream>>,
     duplex: bool,
+    /// The second player's own device. Their window owns the strong token: closed, it releases the cable even if
+    /// callbacks stop.
+    second: Option<(Box<dyn Stream>, std::sync::Weak<()>)>,
     trash: Vec<rtrb::Consumer<Trash>>,
     input_failed_at: Option<Instant>,
     output_failed_at: Option<Instant>,
@@ -1586,6 +1620,7 @@ fn control_loop(inner: Arc<Inner>, rx: Receiver<Msg>, events: Sender<Event>) {
         output: None,
         input: None,
         duplex: false,
+        second: None,
         trash: Vec::new(),
         input_failed_at: None,
         output_failed_at: None,
@@ -1598,6 +1633,10 @@ fn control_loop(inner: Arc<Inner>, rx: Receiver<Msg>, events: Sender<Event>) {
                 run.route = route;
                 open_route(&inner, &mut run, &events);
                 inner.opens_done.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(Msg::Second(input, bass, floor, reply)) => {
+                run.second = None;
+                let _ = reply.send(open_second(&inner, &mut run, input, bass, floor));
             }
             Ok(Msg::Shutdown) => {
                 close_all(&inner, &mut run);
@@ -1622,6 +1661,7 @@ fn drain_trash(run: &mut Running) {
 }
 
 fn close_all(inner: &Arc<Inner>, run: &mut Running) {
+    run.second = None;
     // remember where the song was before the output goes away
     run.input = None;
     run.output = None;
@@ -1643,9 +1683,14 @@ fn output_state(inner: &Arc<Inner>, c: &Ctl) -> OutputState {
         song_gain: c.persist.song_gain,
         song_level: c.persist.song_level,
         guitar_gain: c.persist.guitar_gain,
+        guitar_pan: c.persist.guitar_pan,
         master_gain: c.persist.master_gain,
         monitor: c.heard(),
     }
+}
+
+fn input_capacity(info: &StreamInfo) -> usize {
+    info.max_block.max(info.block).max(4096)
 }
 
 fn input_side(
@@ -1674,7 +1719,7 @@ fn input_side(
             board_trim_db: persist.board_trim_db,
             onset_floor: persist.onset_floor,
             onset_bass: persist.onset_bass,
-            max_block: info.max_block.max(info.block).max(4096),
+            max_block: input_capacity(info),
         },
         inner.shared.clone(),
         crx,
@@ -1760,7 +1805,11 @@ fn open_route(inner: &Arc<Inner>, run: &mut Running, events: &Sender<Event>) {
         let c = &mut *guard;
         let (mut out_tx, mut in_tx, mut onsets_rx) = (None, None, None);
         let mut trash = Vec::new();
+        // (the duplex stream reports its output format; an ASIO interface can have another number of inputs, which
+        // the channel picker needs)
+        let mut input_info = None;
         let result = backend::open_duplex(&ireq, &oreq, &mut |iinfo, oinfo| {
+            input_info = Some(iinfo.clone());
             fit_to_rate(c, oinfo.rate);
             let state = output_state(inner, c);
             let input = input_side(
@@ -1786,7 +1835,10 @@ fn open_route(inner: &Arc<Inner>, run: &mut Running, events: &Sender<Event>) {
         });
         match result {
             Ok(stream) => {
-                st.input = Some(stream.info().clone());
+                st.input = input_info.map(|mut info| {
+                    info.block = stream.info().block;
+                    info
+                });
                 st.output = Some(stream.info().clone());
                 st.duplex = true;
                 c.set_out_tx(&inner.shared, out_tx);
@@ -1903,7 +1955,7 @@ fn open_input(inner: &Arc<Inner>, run: &mut Running, st: &mut Status) {
             tx: mon_tx.take().expect("one input side"),
             resampler: LinearResampler::new(info.rate, out_rate),
         };
-        input_side(
+        CaptureSide::Main(Box::new(input_side(
             inner,
             &c.persist,
             c.heard(),
@@ -1912,7 +1964,7 @@ fn open_input(inner: &Arc<Inner>, run: &mut Running, st: &mut Status) {
             &mut trash,
             &mut in_tx,
             &mut onsets_rx,
-        )
+        )))
     });
     match result {
         Ok(stream) => {
@@ -1943,8 +1995,104 @@ fn open_input(inner: &Arc<Inner>, run: &mut Running, st: &mut Status) {
     }
 }
 
+/// P2 never owns a playback device. Keep the primary stream, clock, and rig running
+/// throughout a switch, including while a USB device is being opened.
+fn open_second(
+    inner: &Arc<Inner>,
+    run: &mut Running,
+    input: InputRoute,
+    bass: bool,
+    floor: f32,
+) -> Result<SecondCapture, String> {
+    let (st, rate) = {
+        let ctl = inner.ctl.lock();
+        (ctl.status.clone(), ctl.rate)
+    };
+    let out = st.output.as_ref().ok_or("Waiting for audio output")?;
+    let channel = usize::try_from(input.channel).map_err(|_| "Select one input channel")?;
+    let pair = |info: &StreamInfo| {
+        let block = (info.block as f64 * rate as f64 / info.rate as f64).ceil() as usize;
+        SecondInput::pair(
+            channel,
+            info.rate,
+            input_capacity(info),
+            floor,
+            bass,
+            rate,
+            input_capacity(out),
+            block + out.block + CUSHION_MARGIN,
+            info.latency,
+        )
+    };
+    let (capture, monitor) = if let Some(first) = st.route.input.as_ref().filter(|i| i.device == input.device)
+    {
+        let info = st.input.as_ref().ok_or("Waiting for Player 1's interface")?;
+        if first.channel < 0
+            || first.channel == input.channel
+            || first.channel.max(input.channel) >= info.channels as i32
+        {
+            return Err("Choose a different channel from Player 1".into());
+        }
+        let (tap, capture, monitor) = pair(info);
+        let mut ctl = inner.ctl.lock();
+        if ctl.persist.channel != first.channel {
+            return Err("Input changed".into());
+        }
+        ctl.in_tx
+            .as_mut()
+            .ok_or("No input")?
+            .push(InCmd::SecondInput(tap))
+            .map_err(|_| "Input busy")?;
+        (capture, monitor)
+    } else {
+        // ASIO only supports one active driver here. Windows exposes USB cables as WASAPI endpoints.
+        if input.device.backend == Backend::Asio {
+            return Err("Select the WASAPI input for the second interface".into());
+        }
+        let req = InputRequest {
+            device: input.device,
+            buffer: st.route.buffer,
+            exclusive: st.route.exclusive,
+            rate: Some(rate),
+        };
+        let mut connected = None;
+        let stream = backend::open_input(&req, &mut |info| {
+            let (tap, capture, monitor) = pair(info);
+            connected = Some((capture, monitor));
+            CaptureSide::Second {
+                input: tap,
+                shared: inner.shared.clone(),
+                latency: info.latency,
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        if channel >= stream.info().channels as usize {
+            return Err("Channel unavailable".into());
+        }
+        let (capture, monitor) = connected.ok_or("Couldn't start the second interface")?;
+        run.second = Some((stream, Arc::downgrade(&capture.lifetime)));
+        (capture, monitor)
+    };
+    inner
+        .ctl
+        .lock()
+        .out_tx
+        .as_mut()
+        .ok_or("No output")?
+        .push(OutCmd::SecondMonitor(monitor))
+        .map_err(|_| "Output busy")?;
+    Ok(capture)
+}
+
 /// Watch for failed streams and bring them back.
 fn supervise(inner: &Arc<Inner>, run: &mut Running, events: &Sender<Event>) {
+    if run
+        .second
+        .as_ref()
+        .is_some_and(|(stream, owner)| owner.strong_count() == 0 || stream.failure().is_some())
+    {
+        run.second = None;
+    }
     // a stream that reported failure
     let calls = |c: &AtomicU64| c.load(Ordering::Relaxed);
     if let Some(s) = &run.output
@@ -2056,6 +2204,66 @@ fn open_output_fallback(inner: &Arc<Inner>, run: &mut Running, st: &mut Status) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_interfaces_monitor_and_score_independently() {
+        let engine = Engine::new();
+        let route = |id: &str| InputRoute {
+            device: DeviceId {
+                backend: Backend::Null,
+                id: id.into(),
+            },
+            channel: 0,
+        };
+        let timeout = Duration::from_secs(4);
+        engine.open(Route {
+            input: Some(route("null")),
+            output: Some(route("null").device),
+            ..Default::default()
+        });
+        assert!(engine.settle(timeout));
+        engine.set_monitor(false);
+        let connect = |route| {
+            let pending = engine.second_input(route, false, 0.001);
+            let start = Instant::now();
+            loop {
+                if let Some(result) = pending.poll() {
+                    break result;
+                }
+                assert!(start.elapsed() < timeout);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(connect(route("null")).is_err());
+        let mut second = connect(route("null:sine")).unwrap();
+        let mut amp = crate::rt::second::SecondAmp {
+            volume: 0.6,
+            trim_db: 0.0,
+            pan: 0.0,
+        };
+        assert!(second.set_tone(&ToneSpec::Preset {
+            preset: crate::tone::Preset::Crunch,
+        }));
+        second.set_amp(amp);
+        let start = Instant::now();
+        while second.level() < 0.005 || engine.meters().output_peak < 0.001 {
+            assert!(start.elapsed() < timeout, "second amp was silent");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        amp.volume = 0.0;
+        second.set_amp(amp);
+        let written = second.capture().written();
+        let start = Instant::now();
+        while engine.meters().output_peak > 0.001 || second.capture().written() < written + 48000 {
+            assert!(start.elapsed() < timeout, "mute must keep the detector running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(second.onsets().next().is_some());
+        assert_eq!(engine.meters().level, 0.0);
+        assert!(engine.take_onsets().is_empty());
+        assert_eq!(engine.status().route.input, Some(route("null")));
+        drop(second);
+    }
 
     /// P61: a stream counts as stalled after `STALL_AFTER` of the control thread's steps without a callback; a sleep
     /// (one huge step) doesn't count as one, and a stream that keeps calling never does.

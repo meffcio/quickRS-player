@@ -9,7 +9,7 @@ use eframe::egui;
 use egui::{Align2, Rect, Ui, pos2, vec2};
 use qrs_audio::backend::{DeviceId, DeviceInfo};
 use qrs_audio::devices::DevicePref;
-use qrs_audio::devices::rank::InputKind;
+use qrs_audio::devices::rank::{InputKind, RankedInput};
 use qrs_audio::{Audio, AudioEvent, Choice, Event};
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
@@ -21,6 +21,18 @@ use crate::state::{AppState, AudioMode};
 /// How long the offer stays up.
 const OFFER_FOR: Duration = Duration::from_secs(30);
 const NOTICE_FOR: Duration = Duration::from_secs(6);
+
+/// Keep the same cable numbers in Settings and Player 2 even when default-device priority changes.
+pub fn input_label(d: &DeviceInfo, ranked: &[RankedInput]) -> String {
+    let group = ranked
+        .iter()
+        .filter(|other| other.device.name == d.name && other.device.id.backend == d.id.backend);
+    if group.clone().nth(1).is_none() {
+        return d.label();
+    }
+    let ordinal = 1 + group.filter(|other| other.device.id.id < d.id.id).count();
+    format!("#{ordinal}  {}", d.label())
+}
 
 /// A device you chose, matched against one that's there (by id, else by name).
 pub fn same_device(p: &DevicePref, d: &DeviceInfo) -> bool {

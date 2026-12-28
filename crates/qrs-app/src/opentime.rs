@@ -38,7 +38,7 @@ pub fn run(songs: &[String]) -> anyhow::Result<()> {
         let mut both = [0.0f32; 2];
         for (i, both) in both.iter_mut().enumerate() {
             let t = Instant::now();
-            let l = Loading::start(0, e, &a.key, &keys, Some(48000), &ud, false);
+            let l = Loading::start(0, e, &a.key, &keys, Some(48000), &ud, false, None);
             let loaded = loop {
                 match l.poll() {
                     Some(r) => break r,

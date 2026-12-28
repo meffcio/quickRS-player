@@ -367,13 +367,25 @@ pub struct SongCtx {
     pub playing: bool,
 }
 
+/// Player 2's end of their amp room's rack: what they play through, in place of the engine's own tone, and their input.
+pub struct Second {
+    pub tone: ToneSpec,
+    /// Their input (None: there's none, or it isn't connected yet).
+    pub heard: Option<crate::duet::Heard>,
+    /// Their input's boost.
+    pub trim_db: f32,
+}
+
 /// The pedalboard's state and UI (the tile, the faces with their controls, the history), owned by the player and by
 /// the amp room (D47): everything it needs of its host is here, and what it says or asks goes out through `said`, `tip`
 /// and `reqs` for the host to show.
 pub struct Rack {
     pub board: BoardUi,
     pub song: SongCtx,
+    /// (None in Player 2's amp room: the engine's tone, volume and monitor are Player 1's.)
     pub engine: Option<std::sync::Arc<qrs_audio::Engine>>,
+    /// The rack is Player 2's.
+    pub second: Option<Second>,
     /// The tooltip to draw this frame (text, key, where, anchor).
     pub tip: Option<(Tip, Pos2, Align2)>,
     /// Toasts to show: (text, tail).
@@ -389,6 +401,7 @@ impl Rack {
             board: BoardUi::default(),
             song: SongCtx::default(),
             engine,
+            second: None,
             tip: None,
             said: Vec::new(),
             reqs: Vec::new(),
@@ -398,6 +411,26 @@ impl Rack {
 
     pub fn engine(&self) -> Option<&std::sync::Arc<qrs_audio::Engine>> {
         self.engine.as_ref()
+    }
+
+    /// The tone this player's guitar has now (None: no engine).
+    pub fn tone(&self) -> Option<ToneSpec> {
+        match &self.second {
+            Some(s) => Some(s.tone.clone()),
+            None => self.engine().map(|e| e.tone()),
+        }
+    }
+
+    /// This player's input meters, after its boost.
+    pub fn meters(&self) -> Option<qrs_audio::Meters> {
+        let Some(s) = &self.second else {
+            return self.engine().map(|e| e.meters());
+        };
+        let mut m = s.heard.as_ref()?.ear.meters();
+        let gain = 10f32.powf(s.trim_db / 20.0);
+        m.level *= gain;
+        m.peak *= gain;
+        Some(m)
     }
 
     pub fn say(&mut self, text: impl Into<String>, tail: impl Into<String>) {
@@ -1172,13 +1205,14 @@ impl Rack {
     }
 
     pub(crate) fn board_mode(&self) -> bool {
-        self.engine()
-            .is_some_and(|e| matches!(e.tone(), ToneSpec::Board { .. }))
+        matches!(self.tone(), Some(ToneSpec::Board { .. }))
     }
 
     /// The one way a tone goes from here to the engine: built off this thread, in the order asked for.
     fn send(&mut self, st: &AppState, tone: ToneSpec) {
-        let Some(e) = self.engine.clone() else { return };
+        if self.tone().is_none() {
+            return;
+        }
         let to = self.source(st);
         let from = self.board.sent_for.replace(to);
         // (a song going on to its next tone: no slower than it was)
@@ -1188,15 +1222,19 @@ impl Rack {
             _ => ToneFade::Edit,
         };
         self.board.sent = tone.board().cloned();
-        e.set_tone_later(tone, fade);
+        if let Some(s) = &mut self.second {
+            s.tone = tone;
+        } else if let Some(e) = &self.engine {
+            e.set_tone_later(tone, fade);
+        }
     }
 
     /// Give the engine the board that's heard (only when it changed).
     pub(crate) fn board_send(&mut self, st: &AppState) {
-        let Some(e) = self.engine().cloned() else {
+        let Some(tone) = self.tone() else {
             return;
         };
-        if !matches!(e.tone(), ToneSpec::Board { .. }) {
+        if !matches!(tone, ToneSpec::Board { .. }) {
             self.board.sent = None;
             return;
         }
@@ -1345,7 +1383,7 @@ impl Rack {
     /// The guitar is at rest: nothing rings that a change of level could be heard on. For half a second, or right
     /// now when the song has just `jumped` (a loop coming round, a seek: what rang belongs to the place left).
     fn resting(&mut self, st: &AppState, jumped: bool) -> bool {
-        let level = self.engine().map_or(0.0, |e| e.meters().level);
+        let level = self.meters().map_or(0.0, |m| m.level);
         #[cfg(test)]
         let level = self.board.test_input.unwrap_or(level);
         // (as it came, before the boost: just over the input's noise, -50 dBFS where that isn't known)
@@ -1509,7 +1547,7 @@ impl Rack {
         self.even_piece(st);
         self.board_send(st);
         // the interface clipping while the board plays: CLIP held on the input meter, and said every 30 s at most
-        if let Some(clips) = self.engine().map(|e| e.meters().clips) {
+        if let Some(clips) = self.meters().map(|m| m.clips) {
             if self.board.clips_seen.is_some_and(|c| clips > c) && self.board_mode() {
                 self.board.clip_until = Some(Instant::now() + Duration::from_millis(2500));
                 if self
@@ -1782,7 +1820,7 @@ impl Rack {
     /// What plays now is the rig the engine has: its pieces are the engine's own, so nothing is built or faded again
     /// (P63.7: through the amp room's door the guitar never changes).
     fn as_heard(&mut self, st: &AppState) {
-        let Some(ToneSpec::Board { board: heard }) = self.engine().map(|e| e.tone()) else {
+        let Some(ToneSpec::Board { board: heard }) = self.tone() else {
             return;
         };
         let now = self.board_now(st);

@@ -177,6 +177,8 @@ pub enum Ask {
     Gate,
     Volume(f32),
     VolumeSet,
+    /// The other player's room (true: Player 2's).
+    Player(bool),
     /// "Loop my riff", or the end of the loop.
     Loop,
     Record,
@@ -405,7 +407,7 @@ impl Page {
     fn with(room: &mut RoomView, st: &mut AppState, bench: Bench, tab: Tab) -> Page {
         let heard = room.rack.board_now(st);
         let sound = Sound::of(&heard);
-        let engine = st.audio.as_ref().map(|a| a.engine.clone());
+        let engine = room.rack.engine().cloned();
         let (looper, takes) = Page::players(st, engine.clone());
         // (on a thread; the tests' desks would start hundreds)
         if !cfg!(test) {
@@ -565,7 +567,10 @@ impl Page {
         if let Some(g) = self.staged {
             return g;
         }
-        let input = room.rack.engine().is_some_and(|e| e.status().input.is_some());
+        let input = match &room.rack.second {
+            Some(s) => s.heard.is_some(),
+            None => room.rack.engine().is_some_and(|e| e.status().input.is_some()),
+        };
         if !input {
             Guitar::None
         } else if room.hear_off(st) {
@@ -784,7 +789,9 @@ impl Page {
         self.focused = false;
         // the engine in step
         crate::soundlinks::settle(&mut st.userdata);
-        room.rack.engine = st.audio.as_ref().map(|a| a.engine.clone());
+        if !room.second() {
+            room.rack.engine = st.audio.as_ref().map(|a| a.engine.clone());
+        }
         if !room.song {
             room.rack.title = Some(self.bench.name.clone());
         }
@@ -795,7 +802,13 @@ impl Page {
         self.mend(room, st);
         self.play_on(room, st);
         room.listen.set_instrument(st.instrument());
-        let live = room.listen.update(room.rack.engine.as_deref());
+        let live = match &room.rack.second {
+            Some(s) => {
+                let input = room.rack.meters().zip(s.heard.as_ref());
+                room.listen.hear(input.map(|(m, h)| (m, h.ear.capture())))
+            }
+            None => room.listen.update(room.rack.engine.as_deref()),
+        };
         crate::repaint::request_after(
             &ctx,
             if live || self.moving() {
@@ -977,6 +990,14 @@ impl Page {
         let tried = room.rack.hearing().is_some();
         self.settle(room, st, &ask);
         match ask {
+            // (their keys: the page has no buttons for these in Player 2's room)
+            Ask::Loop | Ask::Record | Ask::PlayTake(_) | Ask::LoopTake(_) | Ask::LoopPart(..)
+                if room.second() =>
+            {
+                self.say("The loop and the takes are in Player 1's room");
+            }
+            Ask::SetLevel(_) if room.second() => room.want_settings = Some(crate::duet::PAGE),
+            Ask::Player(second) => room.want_player = Some(second),
             // (what's taken back is the piece that was being tried)
             Ask::Undo if tried => self.hear_mine(room, st),
             Ask::Back => room.closed = true,
@@ -1198,6 +1219,11 @@ impl Page {
                 st.config.set(key, serde_json::json!(on));
                 st.save_config();
                 self.settings(st);
+            }
+            Ask::Outside if room.second() => {
+                crate::duet::set_tone(&mut st.config, crate::duet::Tone::Mine);
+                st.save_config();
+                self.say("Player 2's rig is what they play through");
             }
             Ask::Outside => {
                 let own = crate::tones::songs_own(&st.config);

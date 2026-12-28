@@ -17,6 +17,7 @@ pub mod onset;
 pub mod output;
 pub mod record;
 pub mod ring;
+pub mod second;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -350,6 +351,10 @@ pub enum OutCmd {
     /// for a song not playing yet).
     SongLevel(f32, bool),
     GuitarGain(f32),
+    /// The guitar from left (-1) to right (1).
+    GuitarPan(f32),
+    /// The second player's guitar, to hear beside the first.
+    SecondMonitor(Box<second::SecondMonitor>),
     /// The master volume (P57.14, D730): what's heard, after the sum and before the soft clip; recordings are
     /// tapped before it.
     MasterGain(f32),
@@ -429,6 +434,8 @@ pub enum InCmd {
     RiffAside(bool),
     /// The riff steps aside by itself when you play, until this many seconds after your last note (0: it doesn't).
     RiffGivesWay(f32),
+    /// The second player's guitar, on another channel of this interface.
+    SecondInput(Box<second::SecondInput>),
 }
 
 /// Buffers on their way out of an audio thread, to be freed by the control thread.
@@ -443,6 +450,8 @@ pub enum Trash {
     Record(Arc<record::RecordTap>),
     Riff(Arc<Riff>),
     SongClick(Arc<click::SongClick>),
+    SecondMonitor(Box<second::SecondMonitor>),
+    SecondInput(Box<second::SecondInput>),
 }
 
 /// Hand something to the trash queue without ever freeing it here (if the queue is full, leak it).

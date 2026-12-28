@@ -20,8 +20,8 @@ use super::{
 };
 use crate::clock::now_ns;
 use crate::rt::Duplex;
-use crate::rt::input::InputSide;
 use crate::rt::output::OutputSide;
+use crate::rt::second::CaptureSide;
 
 /// The device id meaning "whatever the system default is right now".
 pub const DEFAULT: &str = "default";
@@ -377,7 +377,7 @@ fn playback_ns(info: &cpal::OutputCallbackInfo, lag: &mut crate::clock::SteadyLa
 /// What a stream thread builds: an input, an output, or both (duplex). (Sent once per stream: size is fine.)
 #[allow(clippy::large_enum_variant)]
 pub enum Side {
-    Input(InputSide),
+    Input(CaptureSide),
     Output(OutputSide),
     Duplex(Duplex),
 }

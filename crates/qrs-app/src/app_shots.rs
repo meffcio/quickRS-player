@@ -248,6 +248,10 @@ impl QuickRs {
                 )]
             }
 
+            shots::Page::Settings(crate::duet::PAGE | "players_duet") | shots::Page::Room("player2") => {
+                vec![(crate::duet::ON_KEY, serde_json::json!(true))]
+            }
+
             // (the Python app's player shots: its tiles, the pedalboard's off)
             p if p.is_player() => vec![("tiles", serde_json::json!([["board", false]]))],
             _ => Vec::new(),
@@ -257,6 +261,10 @@ impl QuickRs {
         if matches!(page, shots::Page::PlayerAt(w) if w.contains("teacher")) {
             staged.push((crate::experimental::LEVELS, true.into()));
             staged.push((crate::experimental::TEACHER, true.into()));
+        }
+        let duet = matches!(page, shots::Page::PlayerAt(w) if w.contains("duet"));
+        if duet || page == shots::Page::Lib("picker_duet") {
+            staged.push((crate::duet::ON_KEY, true.into()));
         }
         for (k, v) in staged {
             self.shot_saved.push((k, self.state.config.get(k).cloned()));
@@ -276,6 +284,10 @@ impl QuickRs {
                 }
             }
             crate::room::stage_data(&mut self.state);
+        }
+        // (Player 2's room is over everything while it's open)
+        if !matches!(page, shots::Page::Room(_)) && self.room.as_ref().is_some_and(|r| r.second()) {
+            self.room = None;
         }
         self.lib.shot_empty = page == shots::Page::Lib("empty");
         if page != shots::Page::Lib("loading") && self.loading.as_ref().is_some_and(|l| l.is_stub()) {
@@ -390,6 +402,15 @@ impl QuickRs {
                 self.lib.top = 0;
                 self.lib.refresh(&self.state);
             }
+            shots::Page::Lib("picker_duet") => {
+                self.lib.view = View::All;
+                self.lib.query.clear();
+                self.lib.refresh(&self.state);
+                if let Some(g) = self.shot_song() {
+                    self.lib.open_picker(&self.state, g);
+                    self.lib.picker_duet(&mut self.state, g);
+                }
+            }
             shots::Page::Lib("licks") => {
                 self.stage_licks();
                 self.lib.view = View::Licks;
@@ -494,13 +515,22 @@ impl QuickRs {
     /// Screenshot mode: the amp room in a state, on the data that's there: a new player's has nothing (P63.5).
     fn stage_room(&mut self, what: &'static str) {
         // (your board and the room's state go back when the shots move on)
-        for k in ["tone_board", "room"] {
+        for k in ["tone_board", "room", crate::duet::BOARD_KEY, "player2_room"] {
             if !self.shot_saved.iter().any(|(s, _)| *s == k) {
                 self.shot_saved.push((k, self.state.config.get(k).cloned()));
             }
         }
+        let second = what == "player2";
+        if self.room.as_ref().is_some_and(|r| r.second() != second) {
+            self.room = None;
+        }
         if self.room.is_none() {
-            self.room = Some(crate::room::RoomView::open(&mut self.state));
+            let st = &mut self.state;
+            self.room = Some(if second {
+                crate::room::RoomView::open_second(st)
+            } else {
+                crate::room::RoomView::open(st)
+            });
         }
         if let Some(r) = &mut self.room {
             r.stage_shot(&mut self.state, what);

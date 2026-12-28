@@ -216,8 +216,28 @@ pub(super) fn draw(page: &mut Page, cx: &mut Cx, r: Rect) -> Option<Ask> {
         ask = Some(Ask::Back);
     }
 
+    // whose room it is, when there are two players
+    let mut out = b.max.x;
+    if crate::duet::enabled(&cx.st.config) {
+        let w = parts::key_w(&ctx, "P1", Mark::None);
+        for (id, words, second, name) in [
+            ("top-p1", "P1", false, "Player 1's rig"),
+            ("top-p2", "P2", true, "Player 2's rig"),
+        ] {
+            let gap = if second { px(4.0) } else { cx.n(8.0, 12.0) };
+            let kr = Rect::from_min_size(pos2(out + gap, y - 0.5 * h), vec2(w, h));
+            let on = cx.room.second() == second;
+            let resp = page.key(cx, kr, id, words, Mark::None, Key::Main, Some(on), name);
+            cx.tip(&resp, false, || Tip::new(name));
+            if resp.clicked() && !on {
+                ask = Some(Ask::Player(second));
+            }
+            out = kr.max.x;
+        }
+    }
+
     // the name, "changed", the star; under it what it is
-    let x0 = b.max.x + cx.n(14.0, 16.0);
+    let x0 = out + cx.n(14.0, 16.0);
     let dots = parts::key_w(&ctx, "\u{2022}\u{2022}\u{2022}", Mark::None);
     let room = right - x0 - dots - px(24.0);
     let (up, down) = (

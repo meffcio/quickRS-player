@@ -101,7 +101,8 @@ pub(super) fn draw(page: &mut Page, cx: &mut Cx, r: Rect) -> Option<Ask> {
             .fold(0.0, f32::max);
         let set_w = parts::key_w(&ctx, "Set level", Mark::None);
         let rest = right - x - gate_w - gap - rule_w - tuner_w - gap - mid_w;
-        if !cx.narrow && rest > set_w + gap {
+        // (Calibrate is for the first player's input)
+        if !cx.narrow && rest > set_w + gap && !cx.room.second() {
             let kr = Rect::from_min_size(pos2(x, mid - 0.5 * h), vec2(set_w, h));
             let resp = page.key(
                 cx,
@@ -231,10 +232,7 @@ fn letter(n: &str) -> &str {
 
 /// The guitar's volume: the player's knob of that name, 0 to 200 %.
 fn volume(page: &mut Page, cx: &mut Cx, f: Rect, y: f32) -> Option<Ask> {
-    let g = match cx.room.rack.engine() {
-        Some(e) => e.guitar_gain(),
-        None => cx.st.config.f64("guitar_volume", 0.8) as f32,
-    };
+    let g = strip::output(cx.room, cx.st);
     let cap = parts::caps(&cx.p, "VOLUME", pos2(f.min.x, y), Align2::LEFT_TOP);
     let reads = crate::volume::pct(g);
     text::draw(

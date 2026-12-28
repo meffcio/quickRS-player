@@ -20,8 +20,10 @@ mod highway;
 pub use highway::warm as warm_highway;
 pub mod hints;
 mod loopspeed;
+mod multiplayer;
 mod sign;
 pub use highway::{Backdrop, GEM_SIZES, HW_SHADE, LOOK_STEPS, NoteColours, STAGE_KEYS, gem_from, preview};
+pub use multiplayer::MenuGuitar;
 /// The highway's note size from config, for Settings' Reset Display (D143; its one home is the Highway key's card, D441).
 pub mod highway_size {
     pub use super::highway::size_from;
@@ -214,6 +216,15 @@ const MASTER_STACK_W: f32 = 46.0;
 const MASTER_SIDE_MIN_BAR: f32 = 400.0;
 /// Between the footer's volume knobs (a hairline in the middle; 16 since P57.28, for the master's words).
 const VOL_GAP: f32 = 16.0;
+/// "Drop D  ·  Capo 2".
+fn tuning_words(arr: &qrs_formats::Arrangement) -> String {
+    let mut words = arr.tuning_name();
+    if arr.capo > 0 {
+        words.push_str(&format!("  ·  Capo {}", arr.capo));
+    }
+    words
+}
+
 /// config.json: the tab's zoom, kept from song to song.
 const TAB_ZOOM: &str = "tab_zoom";
 /// How far the tab's bars can be widened or narrowed, and its strings spread or closed up, on top of the zoom.
@@ -1054,6 +1065,9 @@ pub struct PlayerView {
     /// The 3D highway (D32), shown instead of the tab while `hw_on` (V).
     pub highway: highway::Highway,
     pub hw_on: bool,
+    second: Option<multiplayer::SecondPlayer>,
+    /// Player 2's run when the song ended, for the results card.
+    second_result: Option<multiplayer::SecondResult>,
     pub synth: SynthPlayer,
     /// Where its cursor is drawn.
     synth_shown: Option<crate::transport::Shown>,
@@ -1437,6 +1451,7 @@ impl PlayerView {
             g,
             entry,
             part,
+            second,
             arr,
             lyrics,
             song,
@@ -1687,6 +1702,8 @@ impl PlayerView {
             .with_size(highway::size_from(&st.config))
             .with_every_number(highway::every_number_from(&st.config)),
             hw_on: st.config.bool("view_highway", false),
+            second: None,
+            second_result: None,
             tools_rect: Rect::NOTHING,
             tab_dock_panels: Vec::new(),
             tab_tools_used: None,
@@ -1780,6 +1797,13 @@ impl PlayerView {
             // the song's saved pitch shift: its version starts now, during the count-in
             p.scorer.transpose(p.mixer.pitch);
             p.restretch(1.0, true);
+        }
+        if let Some((index, arr)) = second {
+            p.hw_on = st.config.bool("view_highway", true);
+            let mut two = p.build_second(st, index, arr);
+            two.whole = true; // (the song opens at its start, wherever the audio offset puts that)
+            p.second = Some(two);
+            p.update_second(st);
         }
         p.tab.zoom = (st.config.f64(TAB_ZOOM, 1.0) as f32).clamp(0.5, 2.5);
         let sid = serde_json::Value::from(p.sid.as_str());
@@ -2032,6 +2056,9 @@ impl PlayerView {
         self.nbn_release(true); // waiting at a note: play on from there
         self.tab.follow = true; // the cursor jumped: bring the tab page to it
         self.scorer.reset_from(time - self.offset);
+        if let Some(second) = &mut self.second {
+            second.seek(time - self.offset);
+        }
         self.heard.rewound(time - self.offset);
         self.ears.moved(time - self.offset);
         if time - self.offset < self.chart.first_note - 0.5 {
@@ -2053,8 +2080,12 @@ impl PlayerView {
 
     /// Point each drawn note at its group in the current scorer.
     fn relink_glyphs(&mut self) {
-        let stimes: Vec<f64> = self.scorer.groups.iter().map(|g| g.t).collect();
-        for gl in &mut self.chart.glyphs {
+        Self::link_groups(&mut self.chart, &self.scorer);
+    }
+
+    fn link_groups(chart: &mut Chart, scorer: &Scorer) {
+        let stimes: Vec<f64> = scorer.groups.iter().map(|g| g.t).collect();
+        for gl in &mut chart.glyphs {
             gl.group = None;
             let j = stimes.partition_point(|&x| x < gl.t - 0.016);
             if j < stimes.len() && (stimes[j] - gl.t).abs() <= 0.016 {
@@ -2199,6 +2230,7 @@ impl PlayerView {
         self.recorded = false;
         self.new_best = false;
         self.result_rank = None;
+        self.second_result = None;
         if started {
             self.run_scored = false;
         }
@@ -2619,8 +2651,7 @@ impl PlayerView {
         let old = self.nota;
         self.nota = Nota::from_config(st);
         if old.rests != self.nota.rests || old.triplets != self.nota.triplets || old.snap != self.nota.snap {
-            let nota = self.nota;
-            self.chart.build_rhythm(&nota);
+            self.refresh_rhythm();
         }
     }
 
@@ -2822,6 +2853,13 @@ impl PlayerView {
     fn act_panels(&mut self, st: &mut AppState, name: &str) -> bool {
         match name {
             "library" => self.reqs.push(PlayerReq::Library),
+            "second_lyrics" => self.toggle_second_lyrics(st),
+            "duet_layout" if self.second.is_some() => {
+                let next = crate::duet::Layout::load(&st.config).next();
+                next.save(st);
+                self.say(format!("Two players  ·  {}", next.label()), "F6");
+                st.ctx.request_repaint();
+            }
             // the results card closed: the song page as it was, stopped at the end (a recording keeps running)
             "summary_close" => {
                 self.summary_dismissed = true;
@@ -3001,56 +3039,26 @@ impl PlayerView {
     /// The view: the tab's zoom and shape, compact rows, tab or highway, the highway's size, speed and camera, written as, chord names, the theme. (P54.13: `act` was one 729-line match.)
     fn act_view(&mut self, st: &mut AppState, name: &str) -> bool {
         match name {
-            "zoom_in" => {
-                self.tab.zoom = (self.tab.zoom * 1.15).min(2.5);
+            "zoom_in" | "zoom_out" | "zoom_reset" => {
+                sizepop::resize(name, &mut self.tab, &mut self.highway);
                 self.zoom_at = Some(Instant::now());
                 self.zoom_what = ZoomWhat::Zoom;
                 st.config.set(TAB_ZOOM, self.tab.zoom as f64);
             }
-            "zoom_out" => {
-                self.tab.zoom = (self.tab.zoom / 1.15).max(0.5);
+            "tab_wider" | "tab_narrower" | "tab_width_reset" => {
+                sizepop::resize(name, &mut self.tab, &mut self.highway);
+                st.config.set("tab_width", self.tab.width_k as f64);
                 self.zoom_at = Some(Instant::now());
-                self.zoom_what = ZoomWhat::Zoom;
-                st.config.set(TAB_ZOOM, self.tab.zoom as f64);
+                self.zoom_what = ZoomWhat::Width;
             }
-            "tab_wider" | "tab_narrower" | "tab_taller" | "tab_shorter" => {
-                let k = if matches!(name, "tab_wider" | "tab_taller") {
-                    1.1
-                } else {
-                    1.0 / 1.1
-                };
-                if matches!(name, "tab_wider" | "tab_narrower") {
-                    self.tab.width_k = (self.tab.width_k * k).clamp(WIDTH_K.0, WIDTH_K.1);
-                    st.config.set("tab_width", self.tab.width_k as f64);
-                    self.zoom_what = ZoomWhat::Width;
-                } else {
-                    self.tab.height_k = (self.tab.height_k * k).clamp(HEIGHT_K.0, HEIGHT_K.1);
-                    st.config.set("tab_height", self.tab.height_k as f64);
-                    self.zoom_what = ZoomWhat::Height;
-                }
+            "tab_taller" | "tab_shorter" | "tab_height_reset" => {
+                sizepop::resize(name, &mut self.tab, &mut self.highway);
+                st.config.set("tab_height", self.tab.height_k as f64);
                 self.zoom_at = Some(Instant::now());
-            }
-            "zoom_reset" => {
-                self.tab.zoom = 1.0;
-                st.config.set(TAB_ZOOM, 1.0);
-                self.zoom_at = Some(Instant::now());
-                self.zoom_what = ZoomWhat::Zoom;
-            }
-            "tab_width_reset" | "tab_height_reset" => {
-                if name == "tab_width_reset" {
-                    self.tab.width_k = 1.0;
-                    st.config.set("tab_width", 1.0);
-                    self.zoom_what = ZoomWhat::Width;
-                } else {
-                    self.tab.height_k = 1.0;
-                    st.config.set("tab_height", 1.0);
-                    self.zoom_what = ZoomWhat::Height;
-                }
-                self.zoom_at = Some(Instant::now());
+                self.zoom_what = ZoomWhat::Height;
             }
             "tab_shape_reset" => {
-                self.tab.width_k = 1.0;
-                self.tab.height_k = 1.0;
+                sizepop::resize(name, &mut self.tab, &mut self.highway);
                 st.config.set("tab_width", 1.0);
                 st.config.set("tab_height", 1.0);
                 self.say("Tab: bar width and string spacing reset", "");
@@ -3112,9 +3120,12 @@ impl PlayerView {
                     "C",
                 );
             }
+            "second_view" => self.toggle_second_view(st),
             "view" => {
                 self.hw_on = !self.hw_on;
                 st.config.set("view_highway", self.hw_on);
+                self.tab.cancel_drags();
+                self.tab.follow = true;
                 self.tab.jump = true;
                 if self.hw_on {
                     let msg = match self.highway.moves(&self.chart) {
@@ -3722,8 +3733,7 @@ impl PlayerView {
             };
             st.config.set("notation", self.nota.to_json());
             if matches!(k, "rests" | "triplets" | "snap") {
-                let nota = self.nota;
-                self.chart.build_rhythm(&nota);
+                self.refresh_rhythm();
             }
             self.say(format!("{}: {}", label.0, if label.1 { "on" } else { "off" }), "");
         }
@@ -3850,7 +3860,9 @@ impl PlayerView {
             Key::Escape if self.tab_full => "tab_full",
             Key::Escape | Key::Backspace => "library",
             Key::F if !ctrl => "tab_full",
+            Key::V if !ctrl && shift && self.second.is_some() => "second_view",
             Key::V if !ctrl => "view",
+            Key::F6 if self.second.is_some() => "duet_layout",
             Key::I if !ctrl && self.hw_on => "hw_invert",
             Key::D if !ctrl && self.hw_on => "hw_backdrop",
             Key::C if shift && !ctrl => "countdown",
@@ -3875,6 +3887,7 @@ impl PlayerView {
             Key::Z if !ctrl => "dd_bar",
             Key::A => "part",
             // the lyrics of the view in front (P62.9)
+            Key::Y if shift && self.second.is_some() => "second_lyrics",
             Key::Y if self.hw_on => HW_LYRICS,
             Key::Y => TAB_LYRICS,
             Key::H => "ear",
@@ -3946,6 +3959,12 @@ impl PlayerView {
                 modifiers,
                 ..
             } => {
+                if matches!(key, Key::F6 | Key::V) && matches!(ev, Event::Key { repeat: true, .. }) {
+                    return;
+                }
+                if *key == Key::Escape && self.split_layout(st).is_some() && self.dismiss_second_panel() {
+                    return;
+                }
                 if self.size_pop && matches!(key, Key::Escape) {
                     self.size_pop = false; // (the size card's own Esc)
                     return;
@@ -3982,6 +4001,7 @@ impl PlayerView {
                     match kind {
                         "speed" | "speedtop" => self.change_speed(if up { 1 } else { -1 }),
                         "diff" => self.change_mastery(if up { 0.1 } else { -0.1 }),
+                        "pan" => {} // mix_dial handles its wheel locally, including in the second viewport
                         "vol" => {
                             let v = self.transport.volume() + if up { 0.05 } else { -0.05 };
                             self.set_volume(st, "vol", v);
@@ -3999,7 +4019,7 @@ impl PlayerView {
                             }
                         }
                     }
-                } else if self.panel_rect.expand2(vec2(12.0, 0.0)).contains(pos) {
+                } else if !self.tab_full && self.panel_rect.expand2(vec2(12.0, 0.0)).contains(pos) {
                     match self.aside {
                         Aside::Controls => {
                             self.ctrl_scroll = (self.ctrl_scroll - notches * 60.0).clamp(0.0, self.ctrl_max);
@@ -4009,7 +4029,9 @@ impl PlayerView {
                                 (self.panel_scroll - notches * 60.0).clamp(0.0, self.panel_max);
                         }
                     }
-                } else {
+                } else if let Some(layout) = self.split_layout(st) {
+                    self.split_wheel(layout, pos, notches);
+                } else if !self.hw_on {
                     self.tab.wheel(notches);
                 }
             }
@@ -4070,6 +4092,7 @@ impl PlayerView {
         drop(piece);
         self.setup_watch(st);
         self.poll_recording(st);
+        self.poll_second_recording(st);
         self.poll_pdf(st);
         self.sync_click();
         if let Some(r) = self.countdown_hold {
@@ -4091,6 +4114,7 @@ impl PlayerView {
             if self.started_playing() {
                 self.run_scored = false;
             }
+            self.second_not_whole(true);
         }
         if self.stretch.as_ref().is_some_and(|j| j.done()) && self.engine().is_some_and(|e| !e.buffering()) {
             // keep the job (its buffer is the engine's) but stop showing progress
@@ -4154,12 +4178,17 @@ impl PlayerView {
             self.new_best = false; // a new run: the last one's results card no longer applies
             self.timing_note = None;
             self.result_rank = None;
+            self.second_result = None;
+            if let Some(second) = &mut self.second {
+                second.recorded = false;
+            }
         } else if ended_now {
             self.recorded = true;
             let unheard = self.unheard();
             self.dd_flush(); // (the last phrase's pass)
             self.keep_timing(st, true);
             self.record_completion(st);
+            self.record_second(st);
             self.dd_save();
             if unheard {
                 self.review = None; // (nothing to review, and nothing saved: D941)
@@ -4235,6 +4264,7 @@ impl PlayerView {
             self.scorer
                 .update(now, None, qrs_audio::clock::now_ns() as f64 / 1e9);
         }
+        self.update_second(st);
         self.dd_tick(); // (a phrase played through is a pass; a chart built for new levels is swapped in, P54.28)
         self.loop_speed_step(); // (before a new loop's own speed below)
         self.loop_resume();
@@ -4977,6 +5007,8 @@ impl PlayerView {
         self.shot_menu = None;
         self.tab.sel = None;
         self.take = None;
+        self.second = None;
+        self.second_result = None;
         // (the review page and its history menu stayed up from 36_review_history into every player shot after it:
         // 13h-13l, 18, 19, 70-72 showed the review, P37.4)
         self.review = None;
@@ -5350,6 +5382,23 @@ impl PlayerView {
                     let open = what == "tab_full_teacher";
                     dock::set_open(&mut st.config, dock::Page::Tab, teacher::DOCK_ID, open);
                 }
+                // the Part panel open in each full screen
+                "tab_full_part" | "hw_full_part" => {
+                    self.shapes.stage(false);
+                    self.tab_full = true;
+                    self.tab.jump = true;
+                    self.size_pop = false;
+                    self.dock_shot = true;
+                    self.hw_on = what == "hw_full_part";
+                    let page = if self.hw_on {
+                        dock::Page::Highway
+                    } else {
+                        dock::Page::Tab
+                    };
+                    for id in ["score", "shapes", teacher::DOCK_ID, dock::PART] {
+                        dock::set_open(&mut st.config, page, id, id == dock::PART);
+                    }
+                }
                 "hw_full_teacher" | "hw_full_teacher_folded" => {
                     self.shapes.stage(false);
                     self.hw_on = true;
@@ -5540,6 +5589,10 @@ impl PlayerView {
                     self.say_for("Tab", "V", 30.0);
                 }
                 "slowing" => self.shot_stretch = Some(0.42),
+                "duet_audio" => self.stage_duet_audio(st),
+                "duet_stacked" | "duet_side" => self.stage_duet_split(st, what),
+                w if w.starts_with("duet_window") => self.stage_duet_window(st, w),
+                "results_duet" => self.shot_song_end(st, what),
                 "toast_noinput" => {
                     self.transport.pause();
                     self.ears.staged = Some(sign::Sign::NoInput);
@@ -5733,7 +5786,7 @@ impl PlayerView {
 
     #[cfg(feature = "shots")]
     /// Screenshot mode: the song over, as the Python tool ends it (paused at the end, the run recorded once), for
-    /// the results card ("results"), its practice-run form ("results_practice") or the no-audio card after it, back
+    /// the results card ("results"), its practice-run ("results_practice") and duet ("results_duet") forms, or the no-audio card after it, back
     /// at 30 s ("no_audio").
     fn shot_song_end(&mut self, st: &mut AppState, what: &str) {
         self.transport.pause();
@@ -5785,6 +5838,7 @@ impl PlayerView {
                 self.practice.bests = vec![best(90, 0.81), best(75, acc), best(60, 0.92)];
                 self.practice.bests_for = self.history_key();
             }
+            "results_duet" => self.stage_duet_results(st),
             "no_audio" => {
                 self.audio_error = "its Vorbis stream ended early (a damaged file?)".into();
                 self.transport.seek(30.0);
@@ -6064,6 +6118,9 @@ impl PlayerView {
             .map(|c| crate::transport::Shown::next(self.synth_shown, wall, &c));
         // the tab moves with the song: every frame while it plays, else only as often as something changes (D632)
         crate::repaint::request(&ctx, self.motion());
+        // Both views use this exact frame time, including on seeks and loop boundaries.
+        let draw_now = self.draw_now();
+        self.second_window(&ctx, st, draw_now, input);
         if self.overlay_up() {
             if self.backdrop.ready(&ctx) {
                 // the song has ended (or is held under the review), so what's under the card doesn't change
@@ -6086,14 +6143,17 @@ impl PlayerView {
         if sheet == Sheet::Drawn {
             return;
         }
+        #[cfg(feature = "shots")]
+        if self.shot_window(ui, st, area, draw_now) {
+            return;
+        }
         self.dials.clear();
         self.tip = None;
         let now = self.now();
-        // (the tab and the highway draw ahead by the screen's lag; the clock and tiles show what's heard)
-        let draw_now = self.draw_now();
         let (main, aside) = Self::layout(area);
         let foot = px(footer_keys::FOOT_H);
-        let well = if self.tab_full && self.hw_on {
+        let split = self.split_layout(st);
+        let well = if self.tab_full && (self.hw_on || split.is_some()) {
             // the highway's full screen: the whole window, edge to edge (P47.1, owner: the margin and the tab's
             // scrollbar groove left it off-centre, with a strip on the right)
             Rect::from_min_size(
@@ -6123,7 +6183,7 @@ impl PlayerView {
         };
         // the tab's toolbar floats on the tab's top right as the highway's does (P54.37, D547, revising D135's row of
         // its own): following, the page keeps the cursor's row under it (`TabView::follow_lead`)
-        let plate = (!self.hw_on).then(|| Self::tab_plate(&ctx, well).0);
+        let plate = (!self.hw_on && split.is_none()).then(|| self.tab_plate(&ctx, well).0);
         self.tab.plate = plate;
         // (the full screen's panels, as last placed)
         self.tab.panels = if self.tab_full {
@@ -6168,13 +6228,30 @@ impl PlayerView {
         };
         self.size_key = Rect::NOTHING; // (the toolbar drawn below sets it)
         // (what goes over the foot, and the room that leaves the view above it: P61 H4)
-        let foot_ui = self.foot_layout(&ctx, well, (!self.hw_on).then_some(&mut tctx));
-        let tab_acts = if self.hw_on {
-            self.highway.full = self.tab_full;
+        let foot_ui = self.foot_layout(&ctx, well, (!self.hw_on && split.is_none()).then_some(&mut tctx));
+        self.highway.full = self.tab_full;
+        let tab_acts = if let Some(layout) = split {
+            self.dock_tab.hide();
+            self.dock_hw.hide();
+            let pane = multiplayer::split_stages(well, layout)[0];
+            let acts = if self.hw_on {
+                self.highway.numerals = numerals;
+                self.highway
+                    .draw_stage(ui, &self.chart, &self.states, draw_now, pane);
+                Vec::new()
+            } else {
+                let acts = self.tab.duet_ui(ui, &tctx, pane, false);
+                self.tip = self.tab.tip.clone();
+                acts
+            };
+            self.draw_split(ui, st, layout, well, draw_now);
+            acts
+        } else if self.hw_on {
             self.highway.numerals = numerals;
             self.highway.hud = self.streak_hud(&ctx);
             self.highway.pop_open = self.size_pop;
             self.highway.lyrics_key = (!self.lyrics.is_empty()).then_some(self.hw_lyrics);
+            self.highway.layout_key = self.second.is_some();
             let piece = crate::perf::piece("highway");
             let out = self
                 .highway
@@ -7264,21 +7341,55 @@ impl PlayerView {
         lit: Option<hud::Lit>,
         enabled: bool,
     ) -> Rect {
+        let base = if kind == "speedtop" { "speed" } else { kind };
+        let r = Self::dial_rect(ui, at, label, value);
+        let hot = enabled && self.dial_interact(ui, r, kind);
+        let held = self.dial_drag.as_ref().is_some_and(|d| d.kind == kind);
+        let scale = Scale {
+            home: Self::dial_home(base),
+            ..Default::default()
+        };
+        let style = matches!(base, "vol" | "gvol").then_some(KnobStyle::Vintage);
+        Self::paint_dial(
+            ui,
+            r,
+            label,
+            value,
+            lit,
+            enabled,
+            self.dial_value(base),
+            scale,
+            style,
+            hot,
+            held,
+        );
+        r
+    }
+
+    fn dial_rect(ui: &Ui, at: Pos2, label: &str, value: &str) -> Rect {
+        let w = Self::knob_unit_w(ui.ctx(), label, value);
+        let bx = px(56.0);
+        Rect::from_min_size(ipos(snap(at.x) - w, snap(at.y) - snap(bx / 2.0)), vec2(w, bx))
+    }
+
+    /// The two windows share the same face, scale, mute indicator and value labels.
+    fn paint_dial(
+        ui: &Ui,
+        r: Rect,
+        label: &str,
+        value: &str,
+        lit: Option<hud::Lit>,
+        enabled: bool,
+        u: f32,
+        scale: Scale,
+        style: Option<KnobStyle>,
+        hot: bool,
+        held: bool,
+    ) {
         let p = ui.painter().clone();
         let th = t();
-        let ctx = ui.ctx().clone();
         let bx = px(56.0);
-        let w = Self::knob_unit_w(&ctx, label, value);
-        // r.midright = (int(at[0]), int(at[1]))
-        let r = Rect::from_min_size(ipos(snap(at.x) - w, snap(at.y) - snap(bx / 2.0)), vec2(w, bx));
         let cy = mid_y(r);
-        let base = if kind == "speedtop" { "speed" } else { kind };
-        // the volumes: chicken-head knobs
-        let style = if base == "vol" || base == "gvol" {
-            Some(KnobStyle::Vintage)
-        } else {
-            None
-        };
         let c = ipos(r.min.x + snap(bx / 2.0), cy);
         // lit: a glow round the knob (red also frames the unit: the guitar muted)
         if let Some(l) = lit.filter(|_| enabled) {
@@ -7291,28 +7402,7 @@ impl PlayerView {
             hud::knob_glow(&p, c, bx - px(10.0), l);
         }
         if enabled {
-            let hot = self.dial_interact(ui, r, kind);
-            if kind == "speedtop" && hot && self.dial_drag.is_none() {
-                self.tip = Some((
-                    Tip::new("Speed").note("= faster  \u{b7}  - slower"),
-                    pos2(r.center().x, r.max.y + px(8.0)),
-                    Align2::CENTER_TOP,
-                ));
-            }
-            // (the dark themes' baked knobs show it: held while dragged, else hovered)
-            let held = self.dial_drag.as_ref().is_some_and(|d| d.kind == kind);
-            knobs::knob_in(
-                &p,
-                c,
-                34.0,
-                self.dial_value(base),
-                Scale {
-                    home: Self::dial_home(base),
-                    ..Default::default()
-                },
-                style,
-                qrs_ui::glass::State::of(hot, held),
-            );
+            knobs::knob_in(&p, c, 34.0, u, scale, style, qrs_ui::glass::State::of(hot, held));
         } else {
             knobs::knob(&p, c, 34.0, 0.0, Scale::default(), style);
         }
@@ -7335,7 +7425,89 @@ impl PlayerView {
             Align2::LEFT_TOP,
             None,
         );
-        r
+    }
+
+    /// A pan control or the second guitar volume. Keep the two viewports' drag states independent.
+    fn mix_dial(
+        ui: &Ui,
+        st: &mut AppState,
+        at: Pos2,
+        second: bool,
+        volume: Option<(&str, bool)>,
+    ) -> (Rect, bool) {
+        use crate::duet;
+        let (label, muted) = volume.unwrap_or(("PAN", false));
+        let pan = volume.is_none();
+        let old = if pan {
+            duet::pan(&st.config, second)
+        } else {
+            duet::volume(&st.config)
+        };
+        let r = Self::dial_rect(ui, at, label, if pan { "R100" } else { "MUTED" });
+        let resp = interact(ui, r, ("mix-dial", second, pan), Sense::click_and_drag());
+        let hot = resp.hovered() || resp.dragged();
+        if hot {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        let wheel = if resp.hovered() {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        Event::MouseWheel { unit, delta, .. } => {
+                            Some(crate::library::wheel_notches(*unit, delta.y))
+                        }
+                        _ => None,
+                    })
+                    .sum::<f32>()
+            })
+        } else {
+            0.0
+        };
+        let min = if pan { -1.0 } else { 0.0 };
+        let raw = old - 2.0 * resp.drag_delta().y / DIAL_TRAVEL + 0.1 * wheel;
+        let v = if pan && resp.double_clicked() {
+            0.0
+        } else {
+            (raw.clamp(min, min + 2.0) * 100.0).round() / 100.0
+        };
+        if v != old {
+            if pan {
+                duet::set_pan(st, second, v);
+            } else {
+                st.config.set(duet::VOL_KEY, v);
+            }
+        }
+        let value = if pan {
+            duet::pan_label(v)
+        } else if muted && !hot {
+            "MUTED".into()
+        } else {
+            format!("{:.0}%", v * 100.0)
+        };
+        Self::paint_dial(
+            ui,
+            r,
+            label,
+            &value,
+            muted.then_some(hud::Lit::Red),
+            true,
+            (v - min) * 0.5,
+            Scale {
+                home: Some(0.5),
+                ..Default::default()
+            },
+            Some(KnobStyle::Vintage),
+            hot,
+            resp.dragged(),
+        );
+        let clicked = resp.clicked();
+        resp.tip(if pan {
+            "Drag or scroll to pan. Double-click to centre."
+        } else {
+            "Drag or scroll to adjust volume. Click to mute or unmute."
+        });
+        (r, clicked)
     }
 
     /// The guitar input in a sunken strip ending at `right`: the pick (click it: dark or light), a light, the
@@ -7696,12 +7868,19 @@ impl PlayerView {
 
     /// The tab's toolbar's plate (P54.37, D547): at the well's top right, placed as the highway's (`highway::tools`).
     /// Its rect and the size key's label (None in a narrow well: its icon and chevron alone) and width.
-    pub(super) fn tab_plate(ctx: &egui::Context, well: Rect) -> (Rect, Option<&'static str>, f32) {
+    fn tab_plate(&self, ctx: &egui::Context, well: Rect) -> (Rect, Option<&'static str>, f32) {
         let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
         let rs_w = Self::rs_highway_w(ctx);
+        let lay_w = self
+            .second
+            .as_ref()
+            .map_or(0.0, |_| highway::word_key_w(ctx, highway::LAYOUT_KEY) + gap);
         let width_with = |label: Option<&str>| {
             let kw = sizepop::key_w(ctx, label);
-            (snap(2.0 * pad + rs_w + gap + kw + gap + key + gap + key), kw)
+            (
+                snap(2.0 * pad + rs_w + gap + kw + gap + lay_w + key + gap + key),
+                kw,
+            )
         };
         let (label, (w, kw)) = [Some(sizepop::TAB_KEY), None]
             .into_iter()
@@ -7723,7 +7902,7 @@ impl PlayerView {
         let ctx = ui.ctx().clone();
         let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
         let rs_w = Self::rs_highway_w(&ctx);
-        let (plate, label, kw) = Self::tab_plate(&ctx, well);
+        let (plate, label, kw) = self.tab_plate(&ctx, well);
         self.tools_rect = plate;
         let over = ctx
             .input(|i| i.pointer.hover_pos())
@@ -7779,6 +7958,20 @@ impl PlayerView {
             }
             x = r.max.x + gap;
         }
+        // the next layout of a duet
+        if self.second.is_some() {
+            let w = highway::word_key_w(&ctx, highway::LAYOUT_KEY);
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(w, key));
+            let id = ("tab-tool", "duet_layout");
+            let resp = highway::word_key(&tu, r, id, highway::LAYOUT_KEY, false);
+            if resp.hovered() {
+                tip = Some((highway::LAYOUT_TIP, "F6", r));
+            }
+            if resp.clicked() {
+                self.acts.push("duet_layout".into());
+            }
+            x = r.max.x + gap;
+        }
         // full view
         {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
@@ -7811,7 +8004,7 @@ impl PlayerView {
             }
             x = r.max.x + gap;
         }
-        // full screen
+        // the window full screen
         let mut out = highway::HwOut::default();
         let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
         out.full_screen_key(&tu, r, "tab-tool", ipos(r.max.x, plate.max.y + px(8.0)));
@@ -7960,7 +8153,14 @@ impl PlayerView {
             has_engine,
         );
         // the seek groove, with the line over it
-        let (x0, x1) = (snap(cradle.max.x + px(24.0)), snap(gtr.min.x - px(24.0)));
+        let left = if self.second.is_some() && gtr.left() - cradle.right() > px(550.0) {
+            let (pan, _) = Self::mix_dial(ui, st, ipos(gtr.left() - px(24.0), cy), false, None);
+            self.dials.push((pan, "pan"));
+            pan.left()
+        } else {
+            gtr.left()
+        };
+        let (x0, x1) = (snap(cradle.max.x + px(24.0)), snap(left - px(24.0)));
         let lab_h = text::line_height(&ctx, Style::new(13.0, 800, th.text));
         let flat_top = snap(cy - snap((lab_h + px(10.0) + px(14.0)) / 2.0));
         // the keys' row first: what doesn't fit the label line beside the keys' names takes a line under the groove,
@@ -9161,13 +9361,129 @@ impl PlayerView {
             self.summary_dismissed,
             self.countdown_until.is_some() || self.transport.playing(),
             self.transport.finished(),
-            self.scorer.unheard() > 0 || self.scorer.groups.iter().any(|g| g.state.is_some()),
+            self.scorer.unheard() > 0
+                || self.scorer.groups.iter().any(|g| g.state.is_some())
+                || self
+                    .second_result
+                    .as_ref()
+                    .is_some_and(|r| r.run.counts.judged() > 0),
         )
+    }
+
+    /// The results card's close key, right-aligned at `rx`: its place, and whether the pointer is on it.
+    fn summary_close_key(&mut self, ui: &Ui, rx: f32, y: f32) -> (Rect, bool) {
+        let p = ui.painter().clone();
+        let th = t();
+        let ctx = ui.ctx().clone();
+        // the close key at the top right (P23.12): the card goes, the song page stays as it was (a recording keeps
+        // running), with Esc's cap beside it
+        let close = Rect::from_min_size(ipos(rx - px(34.0), y + px(4.0)), Vec2::splat(px(34.0)));
+        // a plain grey well that sinks when pressed (owner: the ruby was too much here)
+        let close_resp = interact(ui, close, "sum-close", Sense::click());
+        paint::inset(
+            &p,
+            close,
+            None,
+            if close_resp.is_pointer_button_down_on() {
+                4.5
+            } else {
+                3.0
+            },
+            Fill::Base,
+        );
+        icons::icon(
+            &p,
+            Icon::X,
+            mid(close),
+            13.0,
+            if close_resp.hovered() { th.text } else { th.text_2 },
+        );
+        if close_resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        // (Esc in the ×'s hint, not a bare cap beside it: P57.13)
+        let close_hover = close_resp.hovered();
+        if close_resp.clicked() {
+            self.acts.push("summary_close".into());
+        }
+        (close, close_hover)
+    }
+
+    /// The results card's bottom row: Play again (`primary`: the card's main key), the run's review, Library.
+    fn summary_keys(&mut self, ui: &Ui, lx: f32, rx: f32, y: f32, review: &str, primary: bool) {
+        let ctx = ui.ctx().clone();
+        let lib_w = snap(button_w(&ctx, "Library", "⌫", 15.0, false) + px(20.0));
+        let lib = Rect::from_min_size(ipos(rx - lib_w, y), vec2(lib_w, px(54.0)));
+        // the run's review (P29.1): where the notes went, to practise
+        let rev_w = if self.review.is_some() {
+            snap(button_w(&ctx, review, "E", 15.0, true) + px(20.0))
+        } else {
+            0.0
+        };
+        let rev = Rect::from_min_size(ipos(lib.min.x - px(14.0) - rev_w, y), vec2(rev_w, px(54.0)));
+        let again_end = if rev_w > 0.0 { rev.min.x } else { lib.min.x };
+        let again = Rect::from_min_size(pos2(lx, y), vec2(snap(again_end - px(14.0) - lx), px(54.0)));
+        if rev_w > 0.0
+            && button(
+                ui,
+                rev,
+                "sum-review",
+                review,
+                "E",
+                ButtonStyle {
+                    icon: Some(Icon::Search),
+                    size: 15.0,
+                    r: Some(17.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+        {
+            self.acts.push("review".into());
+        }
+        if button(
+            ui,
+            again,
+            "sum-again",
+            "Play again",
+            "Space",
+            ButtonStyle {
+                primary,
+                icon: Some(Icon::Restart),
+                size: if primary { 16.0 } else { 14.0 },
+                r: Some(17.0),
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("play".into());
+        }
+        if button(
+            ui,
+            lib,
+            "sum-lib",
+            "Library",
+            "⌫", // (Backspace: Esc closes the card)
+            ButtonStyle {
+                size: 15.0,
+                r: Some(17.0),
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("library".into());
+        }
     }
 
     /// The results card over the blurred, dimmed player: accuracy as a ring, the score, the counts, your best runs
     /// (this one lit), Play again / Library.
     fn draw_summary(&mut self, ui: &Ui, st: &AppState, area: Rect) {
+        if let Some(results) = self.duet_results() {
+            self.draw_duet_summary(ui, area, &results);
+            return;
+        }
         if self.unheard() {
             return self.draw_unheard(ui, area);
         }
@@ -9281,37 +9597,7 @@ impl PlayerView {
             _ => "",
         };
         let chip_col = th.warn;
-        // the close key at the top right (P23.12): the card goes, the song page stays as it was (a recording keeps
-        // running), with Esc's cap beside it
-        let close = Rect::from_min_size(ipos(rx - px(34.0), y + px(4.0)), Vec2::splat(px(34.0)));
-        // a plain grey well that sinks when pressed (owner: the ruby was too much here)
-        let close_resp = interact(ui, close, "sum-close", Sense::click());
-        paint::inset(
-            &p,
-            close,
-            None,
-            if close_resp.is_pointer_button_down_on() {
-                4.5
-            } else {
-                3.0
-            },
-            Fill::Base,
-        );
-        icons::icon(
-            &p,
-            Icon::X,
-            mid(close),
-            13.0,
-            if close_resp.hovered() { th.text } else { th.text_2 },
-        );
-        if close_resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        // (Esc in the ×'s hint, not a bare cap beside it: P57.13)
-        let close_hover = close_resp.hovered();
-        if close_resp.clicked() {
-            self.acts.push("summary_close".into());
-        }
+        let (close, close_hover) = self.summary_close_key(ui, rx, y);
         // the header: what this was, and a chip when it wasn't saved
         let mut chip_x = snap(close.min.x - px(14.0));
         if !chip_text.is_empty() {
@@ -9790,70 +10076,7 @@ impl PlayerView {
             }
             y = snap(y + px(54.0) + px(14.0));
         }
-        let next = advice;
-        let lib_w = snap(button_w(&ctx, "Library", "⌫", 15.0, false) + px(20.0));
-        let lib = Rect::from_min_size(ipos(rx - lib_w, y), vec2(lib_w, px(54.0)));
-        // the run's review (P29.1): where the notes went, to practise
-        let rev_w = if self.review.is_some() {
-            snap(button_w(&ctx, "Review", "E", 15.0, true) + px(20.0))
-        } else {
-            0.0
-        };
-        let rev = Rect::from_min_size(ipos(lib.min.x - px(14.0) - rev_w, y), vec2(rev_w, px(54.0)));
-        let again_end = if rev_w > 0.0 { rev.min.x } else { lib.min.x };
-        let again = Rect::from_min_size(pos2(lx, y), vec2(snap(again_end - px(14.0) - lx), px(54.0)));
-        if rev_w > 0.0
-            && button(
-                ui,
-                rev,
-                "sum-review",
-                "Review",
-                "E",
-                ButtonStyle {
-                    icon: Some(Icon::Search),
-                    size: 15.0,
-                    r: Some(17.0),
-                    ..Default::default()
-                },
-            )
-            .clicked()
-        {
-            self.acts.push("review".into());
-        }
-        if button(
-            ui,
-            again,
-            "sum-again",
-            "Play again",
-            "Space",
-            ButtonStyle {
-                primary: next.is_none(),
-                icon: Some(Icon::Restart),
-                size: if next.is_none() { 16.0 } else { 14.0 },
-                r: Some(17.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            self.acts.push("play".into());
-        }
-        if button(
-            ui,
-            lib,
-            "sum-lib",
-            "Library",
-            "⌫", // (Backspace: Esc closes the card)
-            ButtonStyle {
-                size: 15.0,
-                r: Some(17.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            self.acts.push("library".into());
-        }
+        self.summary_keys(ui, lx, rx, y, "Review", advice.is_none());
         if close_hover {
             draw_tip(
                 &p,

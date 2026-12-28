@@ -26,6 +26,7 @@ pub struct Loaded {
     /// The part's key.
     pub part: String,
     pub arr: Arrangement,
+    pub second: Option<(usize, Arrangement)>,
     pub lyrics: Vec<Line>,
     pub song: Option<SongBuffer>,
     /// A stemmed feedpak's stems (`song` is their mix as the pack sets it).
@@ -85,6 +86,7 @@ fn wanted(cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
 impl Loading {
     /// Start reading row `g`'s song `e` (part `part`), decoding its audio at `rate` (None: no engine, no audio).
     /// `ud`: your changes to its tones, levelled as it opens (P61). `levels`: its difficulty ladder too (D1097).
+    /// `second`: Player 2's part.
     pub fn start(
         g: usize,
         e: &SongEntry,
@@ -93,6 +95,7 @@ impl Loading {
         rate: Option<u32>,
         ud: &qrs_library::UserData,
         levels: bool,
+        second: Option<String>,
     ) -> Loading {
         let (tx, rx) = channel();
         let (entry, part_key, keys) = (e.clone(), part.to_string(), keys.clone());
@@ -246,10 +249,28 @@ impl Loading {
                         let _ = h.join();
                     }
                     let key = keyguess::key_of_parts(keyguess::part_weights(&arr).into_iter().chain(others));
+                    // (Player 2's part: both are ready before the song starts)
+                    let second = match second {
+                        Some(id) => {
+                            let index = entry
+                                .arrangements
+                                .iter()
+                                .position(|a| a.key == id)
+                                .ok_or("Player 2's part is no longer available")?;
+                            let chart = if id == part_key {
+                                arr.clone()
+                            } else {
+                                pkg.load(Some(&id), 1.0).map_err(|e| format!("Player 2: {e}"))?
+                            };
+                            Some((index, chart))
+                        }
+                        None => None,
+                    };
                     Ok(Loaded {
                         g,
                         entry,
                         part: part_key,
+                        second,
                         arr,
                         lyrics,
                         song,
@@ -408,6 +429,7 @@ mod tests {
                 None,
                 &Default::default(),
                 true,
+                None,
             );
             let t = Instant::now();
             loop {

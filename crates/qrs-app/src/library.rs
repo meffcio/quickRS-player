@@ -311,6 +311,11 @@ pub enum Req {
         g: usize,
         part: String,
     },
+    Duet {
+        g: usize,
+        part: String,
+        second: String,
+    },
     /// Open the player on row g's part paused, at the start, without counting in (a double-click on a song: owner
     /// request, 2026-11-02); its first Play counts in as ever.
     Open {
@@ -643,6 +648,8 @@ pub struct LibView {
     /// switch on, its preview waiting for its key (owner request, 2026-11-03).
     opened: Option<String>,
     pub picker_sel: usize,
+    picker_second: Option<usize>,
+    picker_right: bool,
     /// The picker's and the playlist menu's lists scrolled (rows; P53.2: they grew past the window); the picker's
     /// scrolled to its selection when that moves (`picker_follow`).
     picker_scroll: f32,
@@ -722,6 +729,8 @@ impl Default for LibView {
             picker_rows: 0,
             opened: None,
             picker_sel: 0,
+            picker_second: None,
+            picker_right: false,
             picker_scroll: 0.0,
             picker_follow: true,
             menu_scroll: 0.0,
@@ -1107,6 +1116,8 @@ impl LibView {
     pub fn open_picker(&mut self, st: &AppState, g: usize) {
         self.picker = Some(g);
         self.picker_rows = st.regroups;
+        self.picker_second = None;
+        self.picker_right = false;
         let last = st.config.str("last_arrangement", "lead");
         self.picker_sel = st
             .song(g)
@@ -1118,13 +1129,60 @@ impl LibView {
         self.picker_follow = true;
     }
 
+    pub(crate) fn picker_duet(&mut self, st: &mut AppState, g: usize) {
+        if !crate::duet::enabled(&st.config) {
+            return;
+        }
+        self.picker_second = if self.picker_second.is_some() {
+            None
+        } else {
+            let parts = &st.song(g).arrangements;
+            Some(
+                parts
+                    .iter()
+                    .enumerate()
+                    .position(|(i, a)| i != self.picker_sel && !a.bonus)
+                    .unwrap_or(self.picker_sel),
+            )
+        };
+        self.picker_right = self.picker_second.is_some();
+        self.picker_follow = true;
+    }
+
+    fn picker_current(&self) -> usize {
+        self.picker_second
+            .filter(|_| self.picker_right)
+            .unwrap_or(self.picker_sel)
+    }
+
+    fn picker_select(&mut self, i: usize) {
+        if self.picker_right && self.picker_second.is_some() {
+            self.picker_second = Some(i);
+        } else {
+            self.picker_sel = i;
+        }
+        self.picker_follow = true;
+    }
+
     fn choose(&mut self, st: &mut AppState, i: usize) {
         let Some(g) = self.picker.take() else { return };
         let Some(a) = st.song(g).arrangements.get(i).cloned() else {
             return;
         };
         st.config.set("last_arrangement", a.name.to_lowercase());
-        self.reqs.push(Req::Play { g, part: a.key });
+        if let Some(second) = self
+            .picker_second
+            .take()
+            .and_then(|j| st.song(g).arrangements.get(j))
+        {
+            self.reqs.push(Req::Duet {
+                g,
+                part: a.key,
+                second: second.key.clone(),
+            });
+        } else {
+            self.reqs.push(Req::Play { g, part: a.key });
+        }
     }
 
     fn toggle_favorite(&mut self, st: &mut AppState, g: Option<usize>) {
@@ -1497,19 +1555,25 @@ impl LibView {
             self.picker_scroll -= wheel_notches(*unit, delta.y);
         }
         if let Event::Key {
-            key, pressed: true, ..
+            key,
+            pressed: true,
+            repeat,
+            ..
         } = ev
         {
             match key {
                 Key::Escape | Key::Backspace => self.picker = None,
-                Key::ArrowDown | Key::ArrowRight => {
-                    self.picker_sel = (self.picker_sel + 1) % n;
+                Key::D if !repeat => self.picker_duet(st, g),
+                Key::ArrowLeft | Key::ArrowRight | Key::Tab if self.picker_second.is_some() => {
+                    self.picker_right = match key {
+                        Key::ArrowRight => true,
+                        Key::ArrowLeft => false,
+                        _ => !self.picker_right,
+                    };
                     self.picker_follow = true;
                 }
-                Key::ArrowUp | Key::ArrowLeft => {
-                    self.picker_sel = (self.picker_sel + n - 1) % n;
-                    self.picker_follow = true;
-                }
+                Key::ArrowDown | Key::ArrowRight => self.picker_select((self.picker_current() + 1) % n),
+                Key::ArrowUp | Key::ArrowLeft => self.picker_select((self.picker_current() + n - 1) % n),
                 Key::Enter | Key::Space => self.choose(st, self.picker_sel),
                 Key::F => self.toggle_favorite(st, Some(g)),
                 Key::P => self.menu = Some(g),
@@ -1518,7 +1582,11 @@ impl LibView {
                         && d >= 1
                         && d <= n
                     {
-                        self.choose(st, d - 1);
+                        if self.picker_second.is_some() {
+                            self.picker_select(d - 1);
+                        } else {
+                            self.choose(st, d - 1);
+                        }
                     }
                 }
             }
@@ -3505,14 +3573,23 @@ impl LibView {
         let rows = e.arrangements.clone();
         let s = scale();
         let (w, h) = (ipx(area.width()), ipx(area.height()));
-        let (pad, rh, gap) = (px(28.0), px(62.0), px(6.0));
-        let pw = trunc_px((560.0 * s).min(w - 40.0 * s));
-        let rest = pad + px(96.0) + px(18.0) + px(16.0) + px(14.0) + px(20.0) + px(52.0) + pad;
+        let duet = self.picker_second.is_some();
+        // (while Player 2 is off the card is as it always was)
+        let two = crate::duet::enabled(&st.config);
+        let short = two && area.height() < px(540.0);
+        let pad = px(if short { 16.0 } else { 28.0 });
+        let art_size = px(if short { 60.0 } else { 96.0 });
+        let rh = px(if short { 50.0 } else { 62.0 });
+        let gap = px(6.0);
+        let pw = trunc_px(((if duet { 680.0 } else { 560.0 }) * s).min(w - 40.0 * s));
+        let headings = if duet { px(26.0) } else { 0.0 };
+        let head = if two { px(56.0) } else { px(48.0) };
+        let rest = 2.0 * pad + art_size + head + headings + px(20.0) + px(52.0);
         // (as many parts as fit the window; the rest scroll)
         let vis = rows_that_fit(rows.len(), rh, gap, pixels(h as f32) - 2.0 * px(16.0) - rest);
         let max_first = rows.len().saturating_sub(vis);
         if self.picker_follow {
-            let first = first_shown(self.picker_scroll, rows.len(), vis, Some(self.picker_sel));
+            let first = first_shown(self.picker_scroll, rows.len(), vis, Some(self.picker_current()));
             self.picker_scroll = first as f32;
             self.picker_follow = false;
         }
@@ -3532,7 +3609,7 @@ impl LibView {
         let outside = Self::modal(ui, area, panel, "picker");
         let p = ui.painter().clone();
         paint::floating(&p, panel, Some(28.0));
-        let art_r = Rect::from_min_size(panel.min + vec2(pad, pad), Vec2::splat(px(96.0)));
+        let art_r = Rect::from_min_size(panel.min + vec2(pad, pad), Vec2::splat(art_size));
         crate::covers::draw(&p, &st.covers, &e, ipx(art_r.width()), art_r, 18.0, true);
         let tx = art_r.max.x + px(18.0);
         let tw = panel.max.x - pad - tx;
@@ -3568,16 +3645,61 @@ impl LibView {
             pos2(if sub.is_empty() { tx } else { sr.max.x + px(10.0) }, centery(sr)),
             11.0,
         );
-        let mut y = art_r.max.y + px(18.0);
-        caps(
-            &p,
-            "CHOOSE A PART",
-            pos2(panel.min.x + pad, y),
-            12.0,
-            Align2::LEFT_TOP,
-            None,
+        let mut y = art_r.bottom() + if two { px(10.0) } else { px(18.0) };
+        let toggle = Rect::from_min_size(
+            pos2(panel.right() - pad - px(150.0), y),
+            vec2(px(150.0), px(36.0)),
         );
-        y += px(16.0) + px(14.0);
+        let toggle_duet = two
+            && button(
+                ui,
+                toggle,
+                "picker-duet",
+                "2 players",
+                "D",
+                ButtonStyle::active(duet),
+            )
+            .clicked();
+        let words = if duet {
+            "CHOOSE BOTH PARTS"
+        } else {
+            "CHOOSE A PART"
+        };
+        let (at, anchor, room) = if two {
+            let room = toggle.left() - panel.left() - pad - px(8.0);
+            (
+                pos2(panel.left() + pad, centery(toggle)),
+                Align2::LEFT_CENTER,
+                Some(room),
+            )
+        } else {
+            (pos2(panel.left() + pad, y), Align2::LEFT_TOP, None)
+        };
+        caps(&p, words, at, 12.0, anchor, room);
+        y += if two { px(46.0) } else { px(16.0) + px(14.0) };
+        let col = (pw - 2.0 * pad - px(16.0) - gap) / 2.0;
+        if let Some(second) = self.picker_second {
+            for (right, idx) in [(false, self.picker_sel), (true, second)] {
+                let x = panel.left() + pad + px(8.0) + if right { col + gap } else { 0.0 };
+                let title = rows.get(idx).map_or("", |r| r.name.as_str());
+                let label = format!("{}  ·  {}", if right { "PLAYER 2" } else { "PLAYER 1" }, title);
+                txt(
+                    &p,
+                    &label,
+                    pos2(x + px(6.0), y + px(10.0)),
+                    13.0,
+                    if right == self.picker_right {
+                        th.accent_ink
+                    } else {
+                        th.text_2
+                    },
+                    800,
+                    Align2::LEFT_CENTER,
+                    Some(col - px(12.0)),
+                );
+            }
+        }
+        y += headings;
         let well = Rect::from_min_size(pos2(panel.min.x + pad, y), vec2(pw - 2.0 * pad, list_h));
         paint::well(&p, well, 20.0);
         list_thumb(&p, well, first, vis, rows.len());
@@ -3585,6 +3707,57 @@ impl LibView {
         let mut chose: Option<usize> = None;
         for (i, a) in rows.iter().enumerate().skip(first).take(vis) {
             let rect = Rect::from_min_size(pos2(well.min.x + px(8.0), ry), vec2(well.width() - px(16.0), rh));
+            let label = format!("{}{}", a.name, if a.bonus { "  (bonus)" } else { "" });
+            let tuning = match a.capo {
+                c if c > 0 => format!("{}  ·  capo on fret {c}", a.tuning),
+                _ => a.tuning.clone(),
+            };
+            if let Some(second) = self.picker_second {
+                for (right, selected) in [(false, self.picker_sel), (true, second)] {
+                    let x = rect.left() + if right { col + gap } else { 0.0 };
+                    let cell = Rect::from_min_size(pos2(x, ry), vec2(col, rh));
+                    let resp = interact(ui, cell, ("duet-row", right, i), Sense::click());
+                    if resp.clicked() {
+                        self.picker_right = right;
+                        self.picker_select(i);
+                    }
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if selected == i || resp.hovered() {
+                        paint::raised(
+                            &p,
+                            cell,
+                            Some(14.0),
+                            if selected == i { 4.0 } else { 2.0 },
+                            Fill::Base,
+                            0.0,
+                        );
+                    }
+                    let mid = centery(cell);
+                    let dot = pos2(x + px(20.0), mid);
+                    if selected == i {
+                        paint::led(&p, dot, 9.0, th.accent);
+                    } else {
+                        paint::dot(&p, dot, 4.0, th.unlit);
+                    }
+                    let at = pos2(x + px(38.0), mid);
+                    let room = Some(col - px(48.0));
+                    txt(
+                        &p,
+                        &label,
+                        at,
+                        16.0,
+                        if selected == i { th.accent_ink } else { th.text },
+                        800,
+                        Align2::LEFT_BOTTOM,
+                        room,
+                    );
+                    txt(&p, &tuning, at, 13.0, th.caption, 500, Align2::LEFT_TOP, room);
+                }
+                ry += rh + gap;
+                continue;
+            }
             let resp = interact(ui, rect, ("picker-row", i), Sense::click());
             let on = i == self.picker_sel;
             let hot = resp.hovered();
@@ -3608,7 +3781,6 @@ impl LibView {
                 11.0,
                 CapOn::Material,
             );
-            let label = format!("{}{}", a.name, if a.bonus { "  (bonus)" } else { "" });
             txt(
                 &p,
                 &label,
@@ -3619,10 +3791,6 @@ impl LibView {
                 Align2::LEFT_BOTTOM,
                 Some(rect.width() * 0.5),
             );
-            let tuning = match a.capo {
-                c if c > 0 => format!("{}  ·  capo on fret {c}", a.tuning),
-                _ => a.tuning.clone(),
-            };
             txt(
                 &p,
                 &tuning,
@@ -3702,7 +3870,11 @@ impl LibView {
             .unwrap_or_default();
         let mut act: Option<&str> = None;
         // (narrow: the key cap goes, then the part's name, before the words are cut, P54.13)
-        let full = format!("Play {part_name}");
+        let full = if duet {
+            "Play together".to_string()
+        } else {
+            format!("Play {part_name}")
+        };
         let fits = |l: &str, k: &str| button_width(&ctx, l, k, 16.0, true) <= play_w;
         let (play_label, play_key) = if fits(&full, "Enter") {
             (full, "Enter")
@@ -3743,6 +3915,11 @@ impl LibView {
                 act = Some(o.2);
             }
             x += wd + px(12.0);
+        }
+        if toggle_duet {
+            self.picker_duet(st, g);
+            ctx.request_repaint();
+            return;
         }
         match act {
             Some("play") => self.choose(st, self.picker_sel),
@@ -4374,6 +4551,103 @@ fn first_row(top: usize, len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use eframe::egui;
+
+    #[test]
+    fn duet_picker_waits_for_both_parts_and_resets_to_solo_on_reopen() {
+        use egui::Key;
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut entry = qrs_library::scan::SongEntry::default();
+        for name in ["Lead", "Rhythm", "Bass"] {
+            entry.arrangements.push(qrs_library::scan::PartEntry {
+                name: name.into(),
+                key: name.to_lowercase(),
+                ..Default::default()
+            });
+        }
+        let mut st = crate::state::AppState::for_test(&ctx, dir.path().to_owned(), entry);
+        let mut lv = super::LibView::default();
+        // Player 2 off: no second part to choose
+        lv.open_picker(&st, 0);
+        lv.picker_duet(&mut st, 0);
+        assert!(lv.picker_second.is_none());
+        st.config.set(crate::duet::ON_KEY, true);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let press = |lv: &mut super::LibView, st: &mut crate::state::AppState, key| {
+            lv.handle(
+                st,
+                area,
+                &egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            )
+        };
+        lv.open_picker(&st, 0);
+        for key in [Key::D, Key::Num3, Key::ArrowLeft, Key::Num2] {
+            press(&mut lv, &mut st, key);
+        }
+        assert_eq!((lv.picker_sel, lv.picker_second), (1, Some(2)));
+        assert!(lv.reqs.is_empty());
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            },
+            |ui| lv.draw_picker(ui, &mut st, area),
+        )
+        .textures_delta
+        .clear();
+        press(&mut lv, &mut st, Key::Enter);
+        assert!(
+            matches!(lv.reqs.pop(), Some(super::Req::Duet{g:0, part, second}) if part == "rhythm" && second == "bass")
+        );
+        lv.open_picker(&st, 0);
+        press(&mut lv, &mut st, Key::Num1);
+        assert!(matches!(lv.reqs.pop(), Some(super::Req::Play{g:0, part}) if part == "lead"));
+
+        // The same song, using only clicks, with both players on Rhythm.
+        lv.open_picker(&st, 0);
+        let mut click = |x, y| {
+            let pos = egui::pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+            ] {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| lv.draw_picker(ui, &mut st, area),
+                )
+                .textures_delta
+                .clear();
+            }
+            (lv.picker_sel, lv.picker_second, lv.reqs.len())
+        };
+        assert_eq!(click(810.0, 265.0), (0, Some(1), 0)); // 2 players
+        assert_eq!(click(800.0, 480.0), (0, Some(2), 0)); // Player 2: Bass
+        assert_eq!(click(450.0, 410.0), (1, Some(2), 0)); // Player 1: Rhythm
+        assert_eq!(click(800.0, 410.0), (1, Some(1), 0));
+        click(430.0, 565.0); // Play together
+        assert!(
+            matches!(lv.reqs.pop(), Some(super::Req::Duet{g:0, part, second}) if part == "rhythm" && second == "rhythm")
+        );
+    }
 
     /// P54.20 (D344): a group folds only with 5 items or more: PROGRESS (played, not played, the three 65 / 80 / 90%
     /// lists) folds; DIFFICULTY's three bands, a library's two tunings, a few techniques show flat.
