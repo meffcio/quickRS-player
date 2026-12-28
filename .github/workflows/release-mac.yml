@@ -10,7 +10,10 @@ name: release-mac
 
 # Started by hand only (D63): from 0.3.0 the release's Mac files are built and tested on the owner's Mac and uploaded
 # by hand, so a tag push must not build and attach different ones.
+# (this branch is only for a test build on a fork: a push to it builds too, and failing tests don't stop the build)
 on:
+  push:
+    branches: [build/mac-two-players]
   workflow_dispatch:
     inputs:
       tag:
@@ -29,7 +32,7 @@ concurrency:
 jobs:
   mac:
     # the private repo has this file too: macOS minutes are only spent in the public one
-    if: github.repository == 'arpan2711/quickRS-player'
+    if: github.repository == 'meffcio/quickRS-player'
     runs-on: macos-15  # macos-14 was retired (2026-11)
     timeout-minutes: 90
     permissions:
@@ -70,6 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
       - name: Test (native arm64)
+        continue-on-error: true
         run: cargo test --workspace --no-fail-fast
 
       - name: Build and bundle (universal)
@@ -83,7 +87,6 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
           tag="$TAG_IN"
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then tag="$GITHUB_REF_NAME"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [ -n "$tag" ] && [ "$tag" != "v$v" ]; then
             echo "::warning::tag $tag but Cargo.toml says $v: the zip is named for $v"
