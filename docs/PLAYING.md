@@ -622,7 +622,9 @@ position are in the main window.
 
 **Volume and pan.** Player 2's volume is in Settings, and a knob in the duet.
 Each guitar can sit to the left or right, in a duet only: double-click a pan
-control for the middle. The backing track keeps its stereo mix.
+control for the middle. In Settings, hold `Ctrl` as you drag a pan for fine
+steps, and drag it with the right button to mirror it: one player goes left as
+the other goes right. The backing track keeps its stereo mix.
 
 **Leaving.** If Player 2 has to stop (a cable gives up), *Leave song* in their
 *Audio* panel (`G`), or closing their window, lets Player 1 play on alone. They

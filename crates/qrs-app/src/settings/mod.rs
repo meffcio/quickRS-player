@@ -97,6 +97,7 @@ use qrs_ui::keys::{CapOn, keycap};
 use qrs_ui::paint::{self, FaceKind, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::{self, ThemeName, t};
+use qrs_ui::tip::TipExt;
 use qrs_ui::units::{self, pixels, px};
 use qrs_ui::widgets::{self, ButtonStyle, interact, switch_size};
 
@@ -203,6 +204,8 @@ pub struct SettingsView {
     why: String,
     /// The volume slider being dragged ("vol" / "gvol").
     slider: Option<&'static str>,
+    /// A pan being set finely: the pointer's x last, and where the slider has got to (0 to 1).
+    fine_pan: Option<(f32, f32)>,
     tile_drag: Option<TileDrag>,
     scroll: f32,
     max_scroll: f32,
@@ -374,6 +377,7 @@ impl SettingsView {
             message: None,
             why: String::new(),
             slider: None,
+            fine_pan: None,
             tile_drag: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -1974,24 +1978,30 @@ impl SettingsView {
         if resp.is_pointer_button_down_on() || resp.dragged() {
             self.slider = Some(kind);
             if let Some(pos) = resp.interact_pointer_pos() {
-                let u = ((pos.x - groove.min.x) / groove.width().max(1.0)).clamp(0.0, 1.0);
-                let v = if matches!(kind, "gvol" | "p2vol") {
-                    2.0 * u
-                } else {
-                    u
+                let to = ((pos.x - groove.min.x) / groove.width().max(1.0)).clamp(0.0, 1.0);
+                let v = match kind {
+                    "gvol" | "p2vol" => (2.0 * to).to_string(),
+                    "pan" | "p2pan" => self.pan_dragged(ui, pos.x, groove.width(), to, u),
+                    _ => to.to_string(),
                 };
                 self.acts.push(format!("set{kind}:{v}"));
             }
         } else if self.slider == Some(kind) {
             self.slider = None;
+            self.fine_pan = None;
             self.acts.push("saveconfig".into());
         }
         let hot = self.slider == Some(kind);
         // (a guitar's place between the speakers: from the middle, where a double click puts it)
         let pan = kind.ends_with("pan");
-        if pan && resp.double_clicked() {
-            self.acts.push(format!("set{kind}:0.5"));
-            self.acts.push("saveconfig".into());
+        if pan {
+            let both = resp.double_clicked_by(egui::PointerButton::Secondary);
+            if both || resp.double_clicked() {
+                let mirror = if both { two::MIRROR } else { "" };
+                self.acts.push(format!("set{kind}:0.5{mirror}"));
+                self.acts.push("saveconfig".into());
+            }
+            resp.tip(two::PAN_TIP);
         }
         widgets::slider(&p, groove, u, pan.then_some(0.5), 28.0, hot, None);
         let h = groove.max.y + knob_r - y;
