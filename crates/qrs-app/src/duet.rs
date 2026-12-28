@@ -214,6 +214,8 @@ pub const VIEW_KEY: &str = "player2_highway";
 /// The song's words on Player 2's side: over their highway, under their tab.
 pub const LYRICS_KEY: &str = "player2_lyrics";
 pub const LAYOUT_KEY: &str = "player2_layout";
+/// Whose shapes their Shapes panel shows, RS's or quickRS's (unset: as Player 1's).
+pub const SHAPES_KEY: &str = "player2_shapes_source";
 
 /// Player 2's own highway and tab sizes. One that isn't set follows Player 1's.
 pub const HW_SPEED_KEY: &str = "player2_hw_speed";

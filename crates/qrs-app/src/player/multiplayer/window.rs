@@ -11,6 +11,7 @@ use qrs_ui::widgets::{ButtonStyle, button, interact};
 
 use super::super::dock::{self, Card, Dock, PART, Page};
 use super::super::highway::{self, HW_SIZE_TIP, Hud, HwOut, LYRICS_KEY, lyrics_tip, word_key, word_key_w};
+use super::super::shapes_tile::{self, Shapes};
 use super::super::tiles::{Words, hw_lyric_room, keep_left_of};
 use super::super::{AppState, Nota, PlayerView, draw_tip, sizepop, txt};
 use super::SecondPlayer;
@@ -102,7 +103,9 @@ impl SecondPlayer {
         self.draw_view(ui, area, on.now, on.playing, on.nota, on.loop_ab, on.words);
         let streak = self.draw_streak(ui, area);
 
+        self.shapes_pill = self.shapes_view().prepare(&st.config, on.now);
         let cards = self.cards(st, on);
+        let mut shapes_tip = None;
         // the Audio panel goes under the pills, so the volume stays in reach
         let audio = self.rig.panel.then(|| {
             let top = (area.top() + px(102.0))
@@ -127,9 +130,14 @@ impl SecondPlayer {
             &tab
         };
         let mut docked = std::mem::take(&mut self.chrome.dock);
-        if area.height() < px(SMALL_H) && !docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards)
+        // (they stay in reach, over the view: in a small window, and the only one open wherever it has no room, as a
+        // click on its pill must open it)
+        let open = |c: &&Card| dock::is_open(&st.config, Page::Second, c.id);
+        let alone = audio.is_none() && cards.iter().filter(open).count() == 1;
+        if (alone || area.height() < px(SMALL_H))
+            && !docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards)
         {
-            avoid.clear(); // (they stay in reach, over the view)
+            avoid.clear();
         }
         docked.place_or_fold(&ctx, &st.config, Page::Second, spots, &avoid, &cards);
         let pop = if self.chrome.size_open {
@@ -143,6 +151,11 @@ impl SecondPlayer {
         let mut owner = |id: &'static str, ui: &Ui, r: Rect| match id {
             SCORE => self.score_card(ui, r),
             SOUND => self.sound_card(ui, st, r),
+            shapes_tile::KEY => {
+                let (h, tip) = self.shapes_view().draw_panel(ui, st, r, on.now, "p2-shapes-src");
+                shapes_tip = tip;
+                h
+            }
             _ => self.part_card(ui, r, on, &mut asked),
         };
         let painted = docked.paint(ui, Page::Second, &cards, pop, &mut owner);
@@ -166,7 +179,7 @@ impl SecondPlayer {
         self.notice(ui, pos2(left, area.top() + px(12.0)), plate.left() - px(12.0), on);
         if let Some(r) = audio {
             self.rig.draw(ui, r, st);
-        } else if let Some((tip, pos, anchor)) = tip.or(painted.tip) {
+        } else if let Some((tip, pos, anchor)) = tip.or(painted.tip).or(shapes_tip) {
             draw_tip(ui.painter(), &tip, pos, anchor, area);
         }
         self.size_card(ui, st, area, true);
@@ -226,6 +239,15 @@ impl SecondPlayer {
         st.ctx.request_repaint();
     }
 
+    fn shapes_view(&mut self) -> Shapes<'_> {
+        Shapes {
+            chart: &self.chart,
+            tile: &mut self.shapes,
+            ear: false,
+            second: true,
+        }
+    }
+
     fn cards(&self, st: &AppState, on: &Shared) -> Vec<Card> {
         let score = if self.rig.capture.is_none() {
             "no input".into()
@@ -253,6 +275,15 @@ impl SecondPlayer {
         vec![
             card(SCORE, "Score", vec2(px(SCORE_W), px(74.0)), score),
             card(SOUND, "Sound", vec2(px(SOUND_W), px(80.0)), sound),
+            Card {
+                longest: self.shapes.longest.clone(),
+                ..card(
+                    shapes_tile::KEY,
+                    "Shapes",
+                    shapes_tile::shapes_panel_size(),
+                    self.shapes_pill.clone(),
+                )
+            },
             card(PART, "Part", dock::part_size(on.parts.len()), self.label.clone()),
         ]
     }

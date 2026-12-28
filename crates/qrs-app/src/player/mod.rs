@@ -204,6 +204,7 @@ const DIAL_STEP: f32 = 14.0;
 const DIAL_TRAVEL: f32 = 160.0;
 /// The master knob's square in the footer (P57.14; P57.28: its name and level beside it, as the others').
 const MASTER_KNOB: f32 = 38.0;
+const PAN_TIP: &str = "Drag or scroll to pan. Double-click to centre.";
 /// From the master knob's square to its words: the tick ring reaches 3 pt past the square, and they stand 4 clear
 /// of it (P61.16, D945).
 const MASTER_GAP: f32 = 7.0;
@@ -7427,23 +7428,9 @@ impl PlayerView {
         );
     }
 
-    /// A pan control or the second guitar volume. Keep the two viewports' drag states independent.
-    fn mix_dial(
-        ui: &Ui,
-        st: &mut AppState,
-        at: Pos2,
-        second: bool,
-        volume: Option<(&str, bool)>,
-    ) -> (Rect, bool) {
+    /// A mix dial's drag, wheel and (a pan's) double-click on `r`, kept in the config. Returns its value.
+    fn mix_turn(ui: &Ui, st: &mut AppState, r: Rect, second: bool, pan: bool) -> (f32, egui::Response) {
         use crate::duet;
-        let (label, muted) = volume.unwrap_or(("PAN", false));
-        let pan = volume.is_none();
-        let old = if pan {
-            duet::pan(&st.config, second)
-        } else {
-            duet::volume(&st.config)
-        };
-        let r = Self::dial_rect(ui, at, label, if pan { "R100" } else { "MUTED" });
         let resp = interact(ui, r, ("mix-dial", second, pan), Sense::click_and_drag());
         let hot = resp.hovered() || resp.dragged();
         if hot {
@@ -7464,6 +7451,11 @@ impl PlayerView {
         } else {
             0.0
         };
+        let old = if pan {
+            duet::pan(&st.config, second)
+        } else {
+            duet::volume(&st.config)
+        };
         let min = if pan { -1.0 } else { 0.0 };
         let raw = old - 2.0 * resp.drag_delta().y / DIAL_TRAVEL + 0.1 * wheel;
         let v = if pan && resp.double_clicked() {
@@ -7478,6 +7470,65 @@ impl PlayerView {
                 st.config.set(duet::VOL_KEY, v);
             }
         }
+        (v, resp)
+    }
+
+    /// Player 1's place between the speakers, first in the footer's volumes in a duet: as small as the narrow
+    /// footer's master, its name under the knob, its value instead whenever it isn't the middle.
+    fn draw_pan_knob(ui: &Ui, st: &mut AppState, r: Rect) {
+        let (v, resp) = Self::mix_turn(ui, st, r, false, true);
+        let hot = resp.hovered() || resp.dragged();
+        let p = ui.painter();
+        let c = ipos(r.center().x, mid_y(r) - px(8.0));
+        let scale = Scale {
+            n: 11,
+            home: Some(0.5),
+            ..Default::default()
+        };
+        let state = qrs_ui::glass::State::of(hot, resp.dragged());
+        knobs::knob_in(
+            p,
+            c,
+            26.0,
+            (v + 1.0) * 0.5,
+            scale,
+            Some(KnobStyle::Vintage),
+            state,
+        );
+        let at = ipos(r.center().x, c.y + px(16.0));
+        if resp.dragged() || v != 0.0 {
+            let ink = if resp.dragged() { t().text } else { t().text_2 };
+            txt(
+                p,
+                &crate::duet::pan_label(v),
+                at,
+                11.0,
+                ink,
+                800,
+                Align2::CENTER_TOP,
+                None,
+            );
+        } else {
+            caps(p, "PAN", at, 11.0, Align2::CENTER_TOP, None);
+        }
+        resp.tip(PAN_TIP);
+    }
+
+    /// A pan control or the second guitar volume. Keep the two viewports' drag states independent.
+    fn mix_dial(
+        ui: &Ui,
+        st: &mut AppState,
+        at: Pos2,
+        second: bool,
+        volume: Option<(&str, bool)>,
+    ) -> (Rect, bool) {
+        use crate::duet;
+        let (label, muted) = volume.unwrap_or(("PAN", false));
+        let pan = volume.is_none();
+        let r = Self::dial_rect(ui, at, label, if pan { "R100" } else { "MUTED" });
+        let (v, resp) = Self::mix_turn(ui, st, r, second, pan);
+        let hot = resp.hovered() || resp.dragged();
+        let min = if pan { -1.0 } else { 0.0 };
         let value = if pan {
             duet::pan_label(v)
         } else if muted && !hot {
@@ -7503,7 +7554,7 @@ impl PlayerView {
         );
         let clicked = resp.clicked();
         resp.tip(if pan {
-            "Drag or scroll to pan. Double-click to centre."
+            PAN_TIP
         } else {
             "Drag or scroll to adjust volume. Click to mute or unmute."
         });
@@ -8126,15 +8177,20 @@ impl PlayerView {
         let master_x = snap(r.max.x - master_w);
         let song_right = snap(master_x - vgap);
         let gtr_right = song_right - song_w - vgap;
+        let gtr_left = gtr_right - Self::knob_unit_w(&ctx, glab, &gtxt);
+        // (in a duet, Player 1's pan before their volume)
+        let pan = self.second.is_some().then(|| {
+            let size = vec2(px(MASTER_STACK_W), px(56.0));
+            Rect::from_min_size(ipos(snap(gtr_left - vgap - size.x), cy - px(28.0)), size)
+        });
+        let well_left = pan.map_or(gtr_left - px(8.0), |r| r.left() - px(6.0));
         let well = Rect::from_min_max(
-            ipos(
-                gtr_right - Self::knob_unit_w(&ctx, glab, &gtxt) - px(8.0),
-                cy - px(33.0),
-            ),
+            ipos(well_left, cy - px(33.0)),
             ipos(r.max.x + px(6.0), cy + px(33.0)),
         );
         paint::inset(&p, well, Some(px(20.0)), 6.0, Fill::Base);
-        for x in [gtr_right + vgap / 2.0, master_x - vgap / 2.0] {
+        let lines = [gtr_right + vgap / 2.0, master_x - vgap / 2.0];
+        for x in lines.into_iter().chain(pan.map(|_| gtr_left - vgap / 2.0)) {
             let x = snap(x);
             p.line_segment(
                 [pos2(x, cy - px(20.0)), pos2(x, cy + px(20.0))],
@@ -8153,10 +8209,10 @@ impl PlayerView {
             has_engine,
         );
         // the seek groove, with the line over it
-        let left = if self.second.is_some() && gtr.left() - cradle.right() > px(550.0) {
-            let (pan, _) = Self::mix_dial(ui, st, ipos(gtr.left() - px(24.0), cy), false, None);
-            self.dials.push((pan, "pan"));
-            pan.left()
+        let left = if let Some(r) = pan {
+            Self::draw_pan_knob(ui, st, r);
+            self.dials.push((r, "pan"));
+            r.left()
         } else {
             gtr.left()
         };

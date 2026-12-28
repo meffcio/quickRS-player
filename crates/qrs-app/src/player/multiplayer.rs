@@ -36,6 +36,8 @@ pub(super) struct SecondPlayer {
     /// The toolbar and panels over the view in Player 2's own window.
     chrome: window::Chrome,
     streak_fx: qrs_ui::streak::StreakFx,
+    shapes: super::shapes_tile::ShapesTile,
+    shapes_pill: String,
     scorer: Scorer,
     states: Vec<Option<Judgement>>,
     rig: Rig,
@@ -108,6 +110,8 @@ impl PlayerView {
             highway,
             chrome: Default::default(),
             streak_fx: Default::default(),
+            shapes: Default::default(),
+            shapes_pill: String::new(),
             scorer,
             states: Vec::new(),
             error: None,
@@ -184,7 +188,7 @@ impl PlayerView {
         self.transport.pause();
         st.config.remove(crate::duet::LAYOUT_KEY);
         st.config.set(crate::duet::VIEW_KEY, !what.contains("_tab"));
-        for id in ["score", "sound", "part"] {
+        for id in ["score", "sound", "shapes", "part"] {
             super::dock::set_open(
                 &mut st.config,
                 super::dock::Page::Second,
@@ -1519,7 +1523,7 @@ mod tests {
             qrs_ui::text::install(&h.st.ctx.clone());
             h.p.join_second(&mut h.st);
             let area = Rect::from_min_size(egui::Pos2::ZERO, size);
-            for id in ["score", "sound", "part"] {
+            for id in ["score", "sound", "shapes", "part"] {
                 window_frames(&mut h, size, vec![vec![]; 8]);
                 let second = h.p.second.as_ref().unwrap();
                 let top = second.highway.lanes.iter().map(|r| r.max.y).fold(0.0, f32::max);
@@ -1534,14 +1538,17 @@ mod tests {
                 assert!(!dock.faded(), "{size:?} {id}");
                 for (id, card, _) in &dock.cards {
                     assert!(area.contains_rect(*card), "{size:?} {id}: {card:?}");
-                    // (the smallest window has no room beside the lanes: a panel opened there covers their far end)
+                    // (the smallest window has no room beside the lanes: a panel opened there covers their far end,
+                    // and the tall Shapes covers their very tip in the next one)
+                    let reach = if size.y < 700.0 { 40.0 } else { 0.0 };
                     for lane in second.highway.lanes.iter().filter(|_| size.y > 400.0) {
-                        assert!(!card.intersects(*lane), "{size:?} {id}: {card:?} over {lane:?}");
+                        let lane = lane.with_min_y(lane.min.y + reach);
+                        assert!(!card.intersects(lane), "{size:?} {id}: {card:?} over {lane:?}");
                     }
                 }
                 assert!(dock.card(id).unwrap().1, "{size:?} {id}: no room to open");
                 // (the next one from the pills again)
-                for id in ["score", "sound", "part"] {
+                for id in ["score", "sound", "shapes", "part"] {
                     crate::player::dock::set_open(&mut h.st.config, Page::Second, id, false);
                 }
             }
@@ -1584,6 +1591,83 @@ mod tests {
             let bass = h.st.ctx.read_response(egui::Id::new(("p2_part", 2_usize)));
             let at = bass.unwrap().rect.center();
             assert_eq!(window_frames(&mut h, size, drag(at, at)).part, Some(2));
+        }
+    }
+
+    #[test]
+    fn player_twos_shapes_are_their_own_parts_and_their_own_choice() {
+        use crate::duet::SHAPES_KEY;
+        use crate::player::dock::{Page, is_open};
+        use crate::player::shapes_tile::SOURCE;
+        for size in WINDOWS {
+            let mut h = H::new();
+            qrs_ui::text::install(&h.st.ctx.clone());
+            h.p.join_second(&mut h.st);
+            // (a G chord in Player 2's part alone)
+            let second = h.p.second.as_mut().unwrap();
+            let mut arr = second.chart.arr.clone();
+            arr.handshapes = vec![qrs_formats::model::HandShape {
+                start: 11.0,
+                end: 14.0,
+                name: "G".into(),
+                frets: vec![3, 2, 0, 0, 0, 3],
+                fingers: vec![2, 1, -1, -1, -1, 3],
+                arpeggio: false,
+            }];
+            second.chart = Chart::new(arr, 60.0, &h.p.nota);
+            window_frames(&mut h, size, vec![vec![]; 8]);
+            assert_eq!(h.p.second.as_ref().unwrap().shapes_pill, "G");
+            let (pill, _) = h.p.second.as_ref().unwrap().chrome.dock.card("shapes").unwrap();
+            window_frames(&mut h, size, drag(pill.center(), pill.center()));
+            window_frames(&mut h, size, vec![vec![]; 8]);
+            assert!(is_open(&h.st.config, Page::Second, "shapes"));
+            assert!(!is_open(&h.st.config, Page::Highway, "shapes"));
+
+            let ours = (egui::Id::new("p2-shapes-src"), 1_usize);
+            let clicks = click_on(&h, ours);
+            window_frames(&mut h, size, clicks);
+            assert_eq!(h.st.config.str(SHAPES_KEY, ""), "quickrs", "{size:?}");
+            assert!(h.st.config.get(SOURCE).is_none());
+        }
+    }
+
+    #[test]
+    fn player_ones_pan_is_in_the_footer_of_every_window_in_a_duet_only() {
+        use crate::duet;
+        for size in [vec2(980.0, 574.0), vec2(1280.0, 720.0), vec2(1920.0, 1028.0)] {
+            let mut h = H::new();
+            let ctx = h.st.ctx.clone();
+            qrs_ui::text::install(&ctx);
+            // (in points, as the main window scales itself to its size)
+            let area = Rect::from_min_size(egui::Pos2::ZERO, size / crate::app::scale_for(size));
+            let frames = |h: &mut H, all: Vec<Vec<Event>>| {
+                for events in all {
+                    let input = egui::RawInput {
+                        screen_rect: Some(area),
+                        predicted_dt: 0.1,
+                        events,
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area))
+                        .textures_delta
+                        .clear();
+                }
+            };
+            let id = egui::Id::new(("mix-dial", false, true));
+            frames(&mut h, vec![vec![]; 3]);
+            assert!(ctx.read_response(id).is_none(), "{size:?}: alone");
+            h.st.config.set(duet::LAYOUT_KEY, "stacked");
+            h.p.join_second(&mut h.st);
+            frames(&mut h, vec![vec![]; 3]);
+            let dial = ctx.read_response(id).expect("Player 1's pan").rect;
+            let bar = h.p.bar;
+            assert!(area.contains_rect(dial), "{size:?}: {dial:?}");
+            assert!(bar.right() < dial.left(), "{size:?}: {dial:?} {bar:?}");
+            assert!(h.p.bar.width() > 100.0, "{size:?}: {}", h.p.bar.width());
+            let at = dial.center();
+            frames(&mut h, drag(at, at + vec2(0.0, 40.0)));
+            assert!(duet::pan(&h.st.config, false) < -0.4, "{size:?}");
+            assert_eq!(duet::pan(&h.st.config, true), 0.0);
         }
     }
 

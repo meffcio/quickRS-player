@@ -85,6 +85,7 @@ pub fn keys(page: &str) -> &'static [&'static str] {
             crate::duet::LAYOUT_KEY,
             crate::duet::VIEW_KEY,
             crate::duet::LYRICS_KEY,
+            crate::duet::SHAPES_KEY,
             crate::duet::VOL_KEY,
             crate::duet::PAN_KEY,
             crate::duet::SECOND_PAN_KEY,
