@@ -204,7 +204,8 @@ const DIAL_STEP: f32 = 14.0;
 const DIAL_TRAVEL: f32 = 160.0;
 /// The master knob's square in the footer (P57.14; P57.28: its name and level beside it, as the others').
 const MASTER_KNOB: f32 = 38.0;
-const PAN_TIP: &str = "Drag or scroll to pan. Double-click to centre.";
+const PAN_TIP: &str = "Drag or scroll to pan, with Ctrl for fine steps. Drag with the right button to mirror the \
+     other player's. Double-click to centre.";
 /// From the master knob's square to its words: the tick ring reaches 3 pt past the square, and they stand 4 clear
 /// of it (P61.16, D945).
 const MASTER_GAP: f32 = 7.0;
@@ -1282,6 +1283,8 @@ pub struct PlayerView {
     /// (P54.6, `sizepop`).
     size_key: Rect,
     size_pop: bool,
+    /// The window shared with Player 2.
+    split: multiplayer::Split,
     /// Where the size card was drawn last frame (NOTHING while it's shut).
     size_pop_rect: Rect,
     tip: Option<(Tip, Pos2, Align2)>,
@@ -1714,6 +1717,7 @@ impl PlayerView {
             frame_acts_seen: None,
             size_key: Rect::NOTHING,
             size_pop: false,
+            split: Default::default(),
             size_pop_rect: Rect::NOTHING,
             tip: None,
             sec_menu: None,
@@ -4002,7 +4006,7 @@ impl PlayerView {
                     match kind {
                         "speed" | "speedtop" => self.change_speed(if up { 1 } else { -1 }),
                         "diff" => self.change_mastery(if up { 0.1 } else { -0.1 }),
-                        "pan" => {} // mix_dial handles its wheel locally, including in the second viewport
+                        "pan" => {} // (mix_turn takes its wheel itself, in the second viewport too)
                         "vol" => {
                             let v = self.transport.volume() + if up { 0.05 } else { -0.05 };
                             self.set_volume(st, "vol", v);
@@ -4030,8 +4034,8 @@ impl PlayerView {
                                 (self.panel_scroll - notches * 60.0).clamp(0.0, self.panel_max);
                         }
                     }
-                } else if let Some(layout) = self.split_layout(st) {
-                    self.split_wheel(layout, pos, notches);
+                } else if self.split_layout(st).is_some() {
+                    self.split_wheel(pos, notches);
                 } else if !self.hw_on {
                     self.tab.wheel(notches);
                 }
@@ -5591,7 +5595,9 @@ impl PlayerView {
                 }
                 "slowing" => self.shot_stretch = Some(0.42),
                 "duet_audio" => self.stage_duet_audio(st),
-                "duet_stacked" | "duet_side" => self.stage_duet_split(st, what),
+                w if w.starts_with("duet_stacked") || w.starts_with("duet_side") => {
+                    self.stage_duet_split(st, w);
+                }
                 w if w.starts_with("duet_window") => self.stage_duet_window(st, w),
                 "results_duet" => self.shot_song_end(st, what),
                 "toast_noinput" => {
@@ -6198,6 +6204,9 @@ impl PlayerView {
             vec2(px(10.0), well.height()),
         );
         self.well = well;
+        // (a window shared with Player 2: this player's half of it, and its toolbar's plate for the tab)
+        let view = split.map_or(well, |_| self.foot_layout(&ctx, well, None).view);
+        let pane = self.begin_split(&ctx, split, view);
         let synth_t = self.synth_shown.map(|s| s.pos).or_else(|| self.take_listen_pos());
         let numerals = self.chart.key.filter(|_| self.chord_numerals);
         // (below full: the phrases' level ticks, and the notes left out faded, P54.39b)
@@ -6232,9 +6241,6 @@ impl PlayerView {
         let foot_ui = self.foot_layout(&ctx, well, (!self.hw_on && split.is_none()).then_some(&mut tctx));
         self.highway.full = self.tab_full;
         let tab_acts = if let Some(layout) = split {
-            self.dock_tab.hide();
-            self.dock_hw.hide();
-            let pane = multiplayer::split_stages(well, layout)[0];
             let acts = if self.hw_on {
                 self.highway.numerals = numerals;
                 self.highway
@@ -7357,6 +7363,7 @@ impl PlayerView {
             label,
             value,
             lit,
+            true,
             enabled,
             self.dial_value(base),
             scale,
@@ -7373,13 +7380,15 @@ impl PlayerView {
         Rect::from_min_size(ipos(snap(at.x) - w, snap(at.y) - snap(bx / 2.0)), vec2(w, bx))
     }
 
-    /// The two windows share the same face, scale, mute indicator and value labels.
+    /// The two windows share the same face, scale, mute indicator and value labels. `glows`: what's `lit` lights
+    /// the knob too, and not its value alone.
     fn paint_dial(
         ui: &Ui,
         r: Rect,
         label: &str,
         value: &str,
         lit: Option<hud::Lit>,
+        glows: bool,
         enabled: bool,
         u: f32,
         scale: Scale,
@@ -7393,7 +7402,7 @@ impl PlayerView {
         let cy = mid_y(r);
         let c = ipos(r.min.x + snap(bx / 2.0), cy);
         // lit: a glow round the knob (red also frames the unit: the guitar muted)
-        if let Some(l) = lit.filter(|_| enabled) {
+        if let Some(l) = lit.filter(|_| enabled && glows) {
             // (inside the volumes' well, clear of the hairline beside it: it ran the well's full height and touched
             // the master's ticks, QA P57.28)
             if l == hud::Lit::Red {
@@ -7457,11 +7466,29 @@ impl PlayerView {
             duet::volume(&st.config)
         };
         let min = if pan { -1.0 } else { 0.0 };
-        let raw = old - 2.0 * resp.drag_delta().y / DIAL_TRAVEL + 0.1 * wheel;
-        let v = if pan && resp.double_clicked() {
+        // (kept whole through a drag: a fine one moves less than the hundredth it's rounded to at a time)
+        let kept = resp.id.with("raw");
+        let from = ui.data(|d| d.get_temp(kept)).filter(|_| resp.dragged());
+        let rate = if pan && crate::pan::fine(ui) {
+            crate::pan::FINE_RATE
+        } else {
+            1.0
+        };
+        let raw = from.unwrap_or(old) + rate * (0.1 * wheel - 2.0 * resp.drag_delta().y / DIAL_TRAVEL);
+        let raw = raw.clamp(min, min + 2.0);
+        ui.data_mut(|d| {
+            if resp.dragged() {
+                d.insert_temp(kept, raw);
+            } else {
+                d.remove_temp::<f32>(kept);
+            }
+        });
+        // (the right button: the other player's goes as far to the other side)
+        let both = pan && resp.double_clicked_by(egui::PointerButton::Secondary);
+        let v = if both || (pan && resp.double_clicked()) {
             0.0
         } else {
-            (raw.clamp(min, min + 2.0) * 100.0).round() / 100.0
+            (raw * 100.0).round() / 100.0
         };
         if v != old {
             if pan {
@@ -7470,13 +7497,17 @@ impl PlayerView {
                 st.config.set(duet::VOL_KEY, v);
             }
         }
+        if both || (pan && resp.dragged() && crate::pan::mirrors(ui)) {
+            duet::mirror_pan(st, second);
+        }
         (v, resp)
     }
 
-    /// Player 1's place between the speakers, first in the footer's volumes in a duet: as small as the narrow
-    /// footer's master, its name under the knob, its value instead whenever it isn't the middle.
-    fn draw_pan_knob(ui: &Ui, st: &mut AppState, r: Rect) {
-        let (v, resp) = Self::mix_turn(ui, st, r, false, true);
+    /// A player's place between the speakers, before their volume in a duet (Player 1's in the footer, Player 2's in
+    /// their Sound panel): as small as the narrow footer's master, its name under the knob, its value instead whenever
+    /// it isn't the middle.
+    fn draw_pan_knob(ui: &Ui, st: &mut AppState, r: Rect, second: bool) {
+        let (v, resp) = Self::mix_turn(ui, st, r, second, true);
         let hot = resp.hovered() || resp.dragged();
         let p = ui.painter();
         let c = ipos(r.center().x, mid_y(r) - px(8.0));
@@ -7511,30 +7542,30 @@ impl PlayerView {
         } else {
             caps(p, "PAN", at, 11.0, Align2::CENTER_TOP, None);
         }
-        resp.tip(PAN_TIP);
+        if resp.is_pointer_button_down_on() && crate::pan::mirrors(ui) {
+            let pans = [false, true].map(|second| crate::duet::pan(&st.config, second));
+            crate::pan::mirror_card(ui.ctx(), r, second, pans);
+        } else {
+            resp.tip(PAN_TIP);
+        }
     }
 
-    /// A pan control or the second guitar volume. Keep the two viewports' drag states independent.
-    fn mix_dial(
-        ui: &Ui,
-        st: &mut AppState,
-        at: Pos2,
-        second: bool,
-        volume: Option<(&str, bool)>,
-    ) -> (Rect, bool) {
-        use crate::duet;
-        let (label, muted) = volume.unwrap_or(("PAN", false));
-        let pan = volume.is_none();
-        let r = Self::dial_rect(ui, at, label, if pan { "R100" } else { "MUTED" });
-        let (v, resp) = Self::mix_turn(ui, st, r, second, pan);
+    /// Player 2's volume, ending at `at` (its right middle), as Player 1's in the footer. Muted, its value says so in
+    /// red (the panel is small: no frame round the knob as the footer's has). Returns its rect and whether a click
+    /// mutes or unmutes.
+    fn second_volume(ui: &Ui, st: &mut AppState, at: Pos2, label: &str, muted: bool) -> (Rect, bool) {
+        let r = Self::dial_rect(ui, at, label, "MUTED");
+        let (v, resp) = Self::mix_turn(ui, st, r, true, false);
         let hot = resp.hovered() || resp.dragged();
-        let min = if pan { -1.0 } else { 0.0 };
-        let value = if pan {
-            duet::pan_label(v)
-        } else if muted && !hot {
+        let muted = muted && !resp.dragged();
+        let value = if muted {
             "MUTED".into()
         } else {
             format!("{:.0}%", v * 100.0)
+        };
+        let scale = Scale {
+            home: Some(0.5),
+            ..Default::default()
         };
         Self::paint_dial(
             ui,
@@ -7542,22 +7573,16 @@ impl PlayerView {
             label,
             &value,
             muted.then_some(hud::Lit::Red),
+            false,
             true,
-            (v - min) * 0.5,
-            Scale {
-                home: Some(0.5),
-                ..Default::default()
-            },
+            v * 0.5,
+            scale,
             Some(KnobStyle::Vintage),
             hot,
             resp.dragged(),
         );
         let clicked = resp.clicked();
-        resp.tip(if pan {
-            PAN_TIP
-        } else {
-            "Drag or scroll to adjust volume. Click to mute or unmute."
-        });
+        resp.tip("Drag or scroll to adjust volume. Click to mute or unmute.");
         (r, clicked)
     }
 
@@ -8058,7 +8083,7 @@ impl PlayerView {
         // the window full screen
         let mut out = highway::HwOut::default();
         let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
-        out.full_screen_key(&tu, r, "tab-tool", ipos(r.max.x, plate.max.y + px(8.0)));
+        out.full_screen_key(&tu, r, "tab-tool", None, ipos(r.max.x, plate.max.y + px(8.0)));
         if out.tip.is_some() {
             self.tip = out.tip;
         }
@@ -8210,7 +8235,7 @@ impl PlayerView {
         );
         // the seek groove, with the line over it
         let left = if let Some(r) = pan {
-            Self::draw_pan_knob(ui, st, r);
+            Self::draw_pan_knob(ui, st, r, false);
             self.dials.push((r, "pan"));
             r.left()
         } else {
@@ -9291,15 +9316,21 @@ impl PlayerView {
         } else {
             (well.max.x - px(14.0), well.min.y + px(31.0))
         };
-        let spot = Rect::from_min_max(
+        let mut spot = Rect::from_min_max(
             pos2(well.min.x + px(10.0), cy - px(19.0)),
             pos2(right, cy + px(19.0)),
         );
+        // (in a window two players share, on the bar over their halves)
+        let mut mid = mid_x(well);
+        if self.split.said.is_positive() {
+            spot = self.split.said.expand2(vec2(0.0, px(5.0)));
+            mid = mid_x(spot);
+        }
         // (with Continuous on, the strip at the foot says it: a notice would lie under them)
         let preparing = self.preparing().filter(|_| !self.foot_takes_progress());
         if let Some((words, u)) = preparing {
             let _steady = qrs_ui::text::steady();
-            self.message_rect = hud::message(p, spot, mid_x(well), &[], &words, "", u);
+            self.message_rect = hud::message(p, spot, mid, &[], &words, "", u);
             // (what was said waits its turn, then has its time)
             if let Some((_, _, until)) = &mut self.toast
                 && *until > Instant::now()
@@ -9314,7 +9345,7 @@ impl PlayerView {
                 .as_ref()
                 .is_some_and(|m| *text_ == format!("{}: clean twice at full speed", m.place));
             let draw = if gold { hud::message_gold } else { hud::message };
-            self.message_rect = draw(p, spot, mid_x(well), &self.toast_keys, text_, tail, None);
+            self.message_rect = draw(p, spot, mid, &self.toast_keys, text_, tail, None);
         }
     }
 

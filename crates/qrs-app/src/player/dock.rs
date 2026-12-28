@@ -673,7 +673,11 @@ impl Dock {
         cards: &[Card],
     ) -> bool {
         let open = self.sizes(ctx, cfg, page, cards, false);
-        place_in(spots, avoid, &open, Flow::Row, self.corner).clear
+        let pl = place_in(spots, avoid, &open, Flow::Row, self.corner);
+        // (whole, not squeezed into a strip beside what they avoid)
+        let widest = spots.iter().map(|s| s.0.width()).fold(0.0, f32::max);
+        let whole = |(r, s): (&Rect, &Vec2)| r.width() > s.x.min(widest) - 1.0;
+        pl.clear && pl.rects.iter().zip(&open).all(whole)
     }
 
     /// Each card's size on a page: open (last frame's height, on its plate) or its pill; all pills with `pills`.
@@ -933,9 +937,16 @@ impl PlayerView {
         let fits = |cfg: &Config| {
             let dock = self.dock(page);
             if page == Page::Highway {
-                dock.fits(ctx, cfg, page, &hw_spots(self.well), &self.highway.lanes, cards)
+                dock.fits(
+                    ctx,
+                    cfg,
+                    page,
+                    &hw_spots(self.dock_well()),
+                    &self.highway.lanes,
+                    cards,
+                )
             } else {
-                let spots = tab_spots(self.well, self.tab.plate);
+                let spots = tab_spots(self.dock_well(), self.tab.plate);
                 dock.fits(ctx, cfg, page, &spots, &self.rows_read(), cards)
             }
         };
@@ -997,6 +1008,33 @@ impl PlayerView {
             &cards,
             Flow::Row,
         );
+    }
+
+    /// The dock on Player 1's half of a shared window: as Player 2's, open cards that fit nowhere as pills, and the
+    /// only one open over the view where it has no room (a click on its pill must open it).
+    pub(super) fn place_half_dock(
+        &mut self,
+        ctx: &egui::Context,
+        st: &AppState,
+        page: Page,
+        panels: &[Panel],
+    ) {
+        let cards = self.dock_cards(panels);
+        let well = self.dock_well();
+        let (hw, tab);
+        let (spots, mut avoid): (&[(Rect, &[Corner])], _) = if page == Page::Highway {
+            hw = hw_spots(well);
+            (&hw, self.highway.lanes.clone())
+        } else {
+            tab = tab_spots(well, self.tab.plate);
+            (&tab, self.rows_read())
+        };
+        let alone = cards.iter().filter(|c| is_open(&st.config, page, c.id)).count() == 1;
+        let dock = self.dock_mut(page);
+        if alone && !dock.fits(ctx, &st.config, page, spots, &avoid, &cards) {
+            avoid.clear();
+        }
+        dock.place_or_fold(ctx, &st.config, page, spots, &avoid, &cards);
     }
 
     fn dock_mut(&mut self, page: Page) -> &mut Dock {

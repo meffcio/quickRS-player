@@ -8,18 +8,19 @@ mod audio;
 mod place;
 mod results;
 mod scale;
+mod tools;
 mod window;
 use crate::duet::Layout;
 pub use audio::MenuGuitar;
 use audio::Rig;
+use qrs_ui::icons::Icon;
 use qrs_ui::theme::t;
-use qrs_ui::tip::Tip;
-use qrs_ui::units;
-use qrs_ui::widgets::{ButtonStyle, Segmented, button, segmented};
+use qrs_ui::units::{self, px, snap};
+use qrs_ui::widgets::{Segmented, segmented};
 pub(super) use results::SecondResult;
 
 use super::{
-    AppState, Chart, Nota, PlayerView, TabCtx, TabView, highway, highway::Highway, sizepop, tab::Score,
+    AppState, Chart, Nota, PlayerView, TabCtx, TabView, caps, dock, highway, highway::Highway, tab::Score,
     tiles, txt,
 };
 
@@ -48,6 +49,28 @@ pub(super) struct SecondPlayer {
     pub(super) recorded: bool,
     /// What was heard of their guitar: a run it wasn't heard in isn't kept, as Player 1's isn't.
     pub(super) heard: super::heard::Heard,
+}
+
+/// A window both players share, as last drawn.
+pub(super) struct Split {
+    /// Each player's half (nothing while they have a window each).
+    halves: [Rect; 2],
+    /// The song's parts are open under Player 1's part key.
+    part_open: bool,
+    part_key: Rect,
+    /// The room on the shared bar between its keys, where a message goes.
+    pub(super) said: Rect,
+}
+
+impl Default for Split {
+    fn default() -> Split {
+        Split {
+            halves: [Rect::NOTHING; 2],
+            part_open: false,
+            part_key: Rect::NOTHING,
+            said: Rect::NOTHING,
+        }
+    }
 }
 
 impl PlayerView {
@@ -156,19 +179,28 @@ impl PlayerView {
         }
     }
 
-    /// Screenshots: both parts in one window, a size card open: Player 2's stacked, Player 1's side by side.
+    /// Screenshots: both parts in one window ("duet_stacked", "duet_side"), on the tab ("..._tab"), in full view
+    /// ("..._full"), with Player 2's Sound panel open ("..._open") or a size card ("..._size": Player 2's stacked,
+    /// Player 1's side by side).
     #[cfg(feature = "shots")]
     pub(super) fn stage_duet_split(&mut self, st: &mut AppState, what: &str) {
         self.transport.pause();
-        let stacked = what == "duet_stacked";
+        let stacked = what.starts_with("duet_stacked");
         let layout = if stacked { "stacked" } else { "side" };
         st.config.set(crate::duet::LAYOUT_KEY, layout);
-        self.hw_on = true;
+        self.hw_on = !what.ends_with("_tab");
+        self.tab_full = what.ends_with("_full");
+        st.config.set(crate::duet::VIEW_KEY, self.hw_on);
+        for id in ["score", "sound", "shapes"] {
+            let open = id == "sound" && what.ends_with("_open");
+            dock::set_open(&mut st.config, dock::Page::Second, id, open);
+        }
         self.second = None;
         self.join_second(st);
-        self.size_pop = !stacked;
+        let size = what.ends_with("_size");
+        self.size_pop = size && !stacked;
         if let Some(second) = &mut self.second {
-            second.chrome.size_open = stacked;
+            second.chrome.size_open = size && stacked;
         }
         self.stage_sung();
     }
@@ -229,6 +261,7 @@ impl PlayerView {
             nota: self.nota,
             loop_ab: None,
             words,
+            split: None,
         };
         second.surface(ui, st, area, &on);
         true
@@ -258,15 +291,15 @@ impl PlayerView {
         self.say(format!("Player 2's lyrics: {state}"), "Shift Y");
     }
 
-    pub(super) fn split_wheel(&mut self, layout: Layout, pos: egui::Pos2, notches: f32) {
+    pub(super) fn split_wheel(&mut self, pos: egui::Pos2, notches: f32) {
         let Some(second) = &mut self.second else { return };
         if second.rig.panel {
             return;
         }
-        let [one, two] = split_stages(self.well, layout);
+        let [one, two] = self.split.halves;
         if !self.hw_on && one.contains(pos) {
             self.tab.wheel(notches);
-        } else if !second.hw_on && two.contains(pos) {
+        } else if !second.hw_on && two.contains(pos) && !second.chrome.covers(pos) {
             second.tab.wheel(notches);
         }
     }
@@ -490,10 +523,16 @@ impl PlayerView {
                         lines: &self.lyrics,
                         starts: &self.lyric_starts,
                     },
+                    split: None,
                 };
                 let asked = second.surface(ui, st, area, &on);
                 part = asked.part.unwrap_or(part);
                 toggle_full |= asked.full;
+                if asked.layout && input {
+                    // (this window closes: the one they now share comes to the front)
+                    change_layout = true;
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+                }
             });
             if toggle_full {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
@@ -543,10 +582,14 @@ impl PlayerView {
         (layout != Layout::Windows).then_some(layout)
     }
 
-    /// Esc in a split view: Player 2's size card, then their Audio panel. False: neither was open.
+    /// Esc in a shared window: an open card of the parts, Player 2's size card, then their Audio panel. False: none
+    /// was open.
     pub(super) fn dismiss_second_panel(&mut self) -> bool {
+        if std::mem::take(&mut self.split.part_open) {
+            return true;
+        }
         if let Some(second) = &mut self.second
-            && std::mem::take(&mut second.chrome.size_open)
+            && (std::mem::take(&mut second.chrome.part_open) || std::mem::take(&mut second.chrome.size_open))
         {
             return true;
         }
@@ -559,8 +602,114 @@ impl PlayerView {
         false
     }
 
-    /// The two scenes share only the frame time. Each projection and its clipping rectangle
-    /// are computed for the space actually available to that player.
+    /// Before a frame: whether the two share the window, and each one's half of `view` (what's left of the well over
+    /// the practice strip). Returns Player 1's half.
+    pub(super) fn begin_split(&mut self, ctx: &egui::Context, layout: Option<Layout>, view: Rect) -> Rect {
+        let Some(layout) = layout else {
+            self.split = Split::default();
+            return view;
+        };
+        self.split.halves = split_rects(view, layout);
+        let one = self.split.halves[0];
+        let name = self.part_label(&self.part_key);
+        let page = window::view_room(one, self.hw_on);
+        self.tab.plate = Some(self.first_tools(&name).place(ctx, page).plate);
+        one
+    }
+
+    /// Where Player 1's panels go in a full view: their view, which is their half of a shared window.
+    pub(super) fn dock_well(&self) -> Rect {
+        let one = self.split.halves[0];
+        if one.is_positive() {
+            window::view_room(one, self.hw_on)
+        } else {
+            self.well
+        }
+    }
+
+    fn first_tools<'a>(&self, part: &'a str) -> tools::Tools<'a> {
+        let lyrics = if self.hw_on {
+            self.hw_lyrics
+        } else {
+            self.tab_lyrics
+        };
+        tools::Tools {
+            second: false,
+            hw_on: self.hw_on,
+            light: self.highway.backdrop.is_light(),
+            part: Some(part),
+            follow: None,
+            lyrics: (!self.lyrics.is_empty()).then_some(lyrics),
+            window: false,
+            size_open: self.size_pop,
+            part_open: self.split.part_open,
+        }
+    }
+
+    /// What's over Player 1's half: the streak and the words, the toolbar and, in full view, the panels a full view
+    /// has. (Outside it the column beside the halves shows the score and the shapes, as when they play alone.)
+    fn over_first_half(&mut self, ui: &mut Ui, st: &mut AppState, now: f64) {
+        let ctx = ui.ctx().clone();
+        let area = self.split.halves[0];
+        let room = self.dock_well();
+        if self.hw_on {
+            self.highway.hud = self.streak_hud(&ctx);
+            self.highway.draw_hud(ui, area);
+        }
+        let page = if self.hw_on {
+            dock::Page::Highway
+        } else {
+            dock::Page::Tab
+        };
+        let mut panels = Vec::new();
+        if self.tab_full && !self.overlay_up() {
+            self.prepare_dock(st);
+            panels = self.dock_panels(page);
+            panels.retain(|p| p.id != dock::PART); // (the toolbar has a key for them)
+        }
+        if panels.is_empty() {
+            self.dock_hw.hide();
+            self.dock_tab.hide();
+        } else {
+            self.place_half_dock(&ctx, st, page, &panels);
+        }
+        if self.hw_on && self.hw_lyrics {
+            let words = tiles::Words {
+                lines: &self.lyrics,
+                starts: &self.lyric_starts,
+            };
+            let room = window::words_room(area, self.highway.sky, &self.dock_hw);
+            let card = self.size_pop_rect;
+            let room = tiles::keep_left_of(room, card.is_positive().then_some(card));
+            words.over_highway(ui, self.highway.sky_ground(), area, room, now);
+        }
+        let name = self.part_label(&self.part_key);
+        let tools = self.first_tools(&name);
+        let bar = tools.place(&ctx, room);
+        let did = tools.draw(ui, &bar);
+        self.size_key = did.size_key.unwrap_or(Rect::NOTHING);
+        self.split.part_key = did.part_key.unwrap_or(Rect::NOTHING);
+        self.split.part_open = (self.split.part_open ^ did.part) && did.part_key.is_some();
+        let lyrics = if self.hw_on {
+            super::HW_LYRICS
+        } else {
+            super::TAB_LYRICS
+        };
+        for (clicked, act) in [(did.view, "view"), (did.size, "size_pop"), (did.lyrics, lyrics)] {
+            if clicked {
+                self.acts.push(act.into());
+            }
+        }
+        if did.tip.is_some() {
+            self.tip = did.tip;
+        }
+        if !panels.is_empty() {
+            self.paint_dock(ui, st, page, &panels);
+        }
+    }
+
+    /// One window for both, Player 1's view drawn already: each half as a window of its own has it, and over them one
+    /// bar with what concerns both.
     pub(super) fn draw_split(
         &mut self,
         ui: &mut Ui,
@@ -569,264 +718,178 @@ impl PlayerView {
         well: Rect,
         now: f64,
     ) {
-        let name = self.part_label(&self.part_key);
+        let [one, two] = self.split.halves;
         let covered = self.overlay_up();
+        let parts = self.part_labels();
+        self.split.part_open &= !covered;
+        if self.hw_on {
+            highway::round_corners(ui.painter(), one, px(ROUND));
+        }
+        self.over_stage(|s| s.over_first_half(ui, st, now));
+
         let Some(second) = self.second.as_mut() else {
             return;
         };
         second.chrome.size_open &= !covered;
-        let [one, two] = split_rects(well, layout);
-        let height = header_height(one.width());
-        second.tab.plate = None; // (its own window's toolbar)
-        let words = tiles::Words {
-            lines: &self.lyrics,
-            starts: &self.lyric_starts,
-        };
-        let stages = split_stages(well, layout);
-        second.draw_view(
-            ui,
-            stages[1],
+        second.chrome.part_open &= !covered;
+        let on = window::Shared {
+            parts: &parts,
             now,
-            self.transport.playing(),
-            self.nota,
-            self.loop_a.zip(self.loop_b),
-            words,
-        );
-        // (each highway's words under its own header, clear of its open size card)
-        let room = |stage: Rect, sky: f32, open: bool, key: Rect, hw_on: bool| {
-            let top = stage.min + vec2(16.0, 6.0);
-            let room = Rect::from_min_max(top, pos2(stage.max.x - 16.0, (sky - 10.0).max(top.y)));
-            tiles::keep_left_of(
-                room,
-                open.then(|| sizepop::card_rect(key, sizepop::card_rows(hw_on), well)),
-            )
+            playing: self.transport.playing(),
+            status: "", // (Player 1's side says it for both)
+            nota: self.nota,
+            loop_ab: self.loop_a.zip(self.loop_b),
+            words: tiles::Words {
+                lines: &self.lyrics,
+                starts: &self.lyric_starts,
+            },
+            split: Some(well),
         };
-        if self.hw_on && self.hw_lyrics {
-            let r = room(stages[0], self.highway.sky, self.size_pop, self.size_key, true);
-            words.over_highway(ui, self.highway.sky_ground(), stages[0], r, now);
+        let asked = second.surface(ui, st, two, &on);
+        let next = asked.part.unwrap_or(second.part);
+        if second.rig.panel {
+            second.audio_over(ui, st, well);
         }
-        let r = room(
-            stages[1],
-            second.highway.sky,
-            second.chrome.size_open,
-            second.chrome.size_key,
-            second.hw_on,
-        );
-        second.words_over(ui, words, stages[1], r, now);
+        if self.split.part_open {
+            let at = self
+                .entry
+                .arrangements
+                .iter()
+                .position(|a| a.key == self.part_key);
+            let at = at.unwrap_or(0);
+            let tuning = super::tuning_words(&self.chart.arr);
+            let (key, open) = (self.split.part_key, &mut self.split.part_open);
+            // (the number keys 1 to 6 pick a part)
+            let picked = tools::part_card(ui, "p1_parts", key, well, (&parts, at, 6), (&tuning, now), open);
+            if let Some(i) = picked.filter(|i| *i != at) {
+                self.acts.push(format!("partn:{i}"));
+            }
+        }
+        self.draw_split_bar(ui, st, layout, well);
+        self.change_second_part(st, next);
+    }
+
+    /// The bar over the halves: the layouts at the left, full view and full screen at the right.
+    fn draw_split_bar(&mut self, ui: &Ui, st: &mut AppState, layout: Layout, well: Rect) {
+        let ctx = ui.ctx();
         let p = ui.painter();
         let th = t();
-        let mut next = second.part;
-        let width = one.width();
-        let slim = width < SLIM;
-        let wide = width >= 800.0;
-        let mut audio = false;
-        for (i, r) in [one, two].into_iter().enumerate() {
-            let first = i == 0;
-            let row = Rect::from_min_size(r.min, vec2(width, height));
-            p.rect_filled(row, 0.0, th.base);
-            let cy = row.top() + if slim { 18.0 } else { 21.0 };
-            let x = row.left() + 8.0;
-            let part_width = (width * 0.25).clamp(72.0, 180.0);
-            let key = |x, w| Rect::from_min_size(pos2(x, cy - 14.0), vec2(w, 28.0));
-            let press = |r, id, label: &str, hint: &str, active| {
-                button(
-                    ui,
-                    r,
-                    ("duet", i, id),
-                    label,
-                    hint,
-                    ButtonStyle {
-                        size: 13.0,
-                        active,
-                        ..Default::default()
-                    },
-                )
-                .clicked()
+        // (in full view the bar is at the window's edge)
+        let (side, top) = if self.tab_full { (12.0, 6.0) } else { (4.0, 2.0) };
+        let row = Rect::from_min_size(
+            pos2(well.left() + px(side), snap(well.top() + px(top))),
+            vec2(well.width() - 2.0 * px(side), px(28.0)),
+        );
+        let gap = px(8.0);
+        let style = qrs_ui::text::Style::new(13.0, 800, th.text);
+        let natural = |icons: bool| {
+            let one = |l: &Layout| {
+                let word = qrs_ui::text::width(ctx, l.label(), style).ceil();
+                word + px(if icons { 28.0 + 22.0 } else { 26.0 })
             };
-            let btn = |x, w, id, label: &str, hint: &str, active| press(key(x, w), id, label, hint, active);
-            let label = if first { &name } else { &second.label };
-            let part = format!("P{}  ·  {}", i + 1, label);
-            if btn(x, part_width, 0, &part, "", false) {
-                if first {
-                    self.acts.push("part".into());
-                } else {
-                    next = (next + 1) % self.entry.arrangements.len();
-                }
+            snap(Layout::ALL.iter().map(one).sum::<f32>() + px(6.0))
+        };
+        let words = [Some("Full view"), Some("Full screen")];
+        let key_w = |word: Option<&str>| word.map_or(px(28.0), |w| highway::icon_word_w(ctx, w));
+        let caption =
+            qrs_ui::text::width(ctx, "LAYOUT", qrs_ui::text::Style::caps(11.0, th.caption)) + px(12.0);
+        // what there's room for: the caption goes first, then the icons, then the words at the right
+        let forms = [
+            (true, true, true),
+            (false, true, true),
+            (false, false, true),
+            (false, false, false),
+        ];
+        let width = |(cap, icons, wordy): (bool, bool, bool)| {
+            let keys: f32 = words.iter().map(|w| key_w(w.filter(|_| wordy)) + gap).sum();
+            natural(icons) + keys + if cap { caption } else { 0.0 }
+        };
+        let form = forms.into_iter().find(|f| width(*f) <= row.width());
+        let (cap, icons, wordy) = form.unwrap_or(forms[3]);
+        let mut right = row.right();
+        let mut out = highway::HwOut::default();
+        for (i, word) in words.into_iter().enumerate().rev() {
+            let word = word.filter(|_| wordy);
+            let w = key_w(word);
+            let r = Rect::from_min_max(pos2(right - w, row.top()), pos2(right, row.bottom()));
+            let tip_at = pos2(r.right(), r.bottom() + px(8.0));
+            if i == 0 {
+                out.full_view_key(ui, r, self.tab_full, word, tip_at);
+            } else {
+                out.full_screen_key(ui, r, "hw-tool", word, tip_at);
             }
-            let w = if wide {
-                108.0
-            } else if slim {
-                64.0
-            } else {
-                76.0
-            };
-            let last = row.right() - 8.0 - if first { 62.0 } else { w };
-            let prev = last - w - 6.0;
-            let view_x = x + part_width + 6.0;
-            let space = prev - view_x - 6.0;
-            let view = if space < 120.0 {
-                Rect::from_min_size(pos2(x, row.bottom() - 28.0), vec2(120.0, 26.0))
-            } else {
-                key(view_x, space.min(146.0))
-            };
-            let hw_on = if first { self.hw_on } else { second.hw_on };
-            if view_switch(ui, view, first, hw_on) {
-                self.acts.push(if first { "view" } else { "second_view" }.into());
-            }
-            if first {
-                if btn(prev, w, 1, "Layout", if wide { "F6" } else { "" }, false) {
-                    self.acts.push("duet_layout".into());
-                }
-                let mut out = super::highway::HwOut::default();
-                let full_key = key(last, 28.0);
-                let tip_at = |r: Rect| pos2(r.right(), row.bottom() + 6.0);
-                out.full_view_key(ui, full_key, self.tab_full, tip_at(full_key));
-                let screen_key = key(last + 34.0, 28.0);
-                out.full_screen_key(ui, screen_key, "hw-tool", tip_at(screen_key));
-                if out.tip.is_some() {
-                    self.tip = out.tip;
-                }
-                self.acts.extend(out.acts.into_iter().map(String::from));
-            } else {
-                if !second.hw_on && btn(prev, w, 1, "Follow", "", second.tab.follow) {
-                    second.tab.follow = true;
-                    second.tab.jump = true;
-                }
-                audio = btn(last, w, 2, "Audio", "", second.rig.panel);
-            }
-            // the size key: left of the keys (Player 2's highway has no Follow there), or in a slim half under them
-            let small = |right: f32, w: f32| {
-                if slim {
-                    Rect::from_min_max(
-                        pos2(right - w, row.bottom() - 25.0),
-                        pos2(right, row.bottom() - 3.0),
-                    )
-                } else {
-                    key(right - w, w)
-                }
-            };
-            let edge = if slim {
-                row.right() - 8.0
-            } else if !first && hw_on {
-                last - 6.0
-            } else {
-                prev - 6.0
-            };
-            let size = small(edge, sizepop::key_w(ui.ctx(), None));
-            let open = if first {
-                self.size_pop
-            } else {
-                second.chrome.size_open
-            };
-            let resp = sizepop::size_key(ui, p, size, if first { "split-1" } else { "split-2" }, None, open);
-            if resp.hovered() && !open {
-                let words = if hw_on { sizepop::HW_KEY } else { sizepop::TAB_KEY };
-                let at = pos2(size.right(), row.bottom() + 6.0);
-                self.tip = Some((Tip::new(words), at, Align2::RIGHT_TOP));
-            }
-            if first {
-                self.size_key = size;
-                if resp.clicked() {
-                    self.acts.push("size_pop".into());
-                }
-            } else {
-                second.chrome.size_key = size;
-                second.chrome.size_open ^= resp.clicked();
-            }
-            let mut keys_left = size.left();
-            // the lyrics, in a song that has them (a very narrow half leaves the key out; Y and Shift+Y work there too)
-            let r = small(keys_left - 6.0, 78.0);
-            let before = if slim && space >= 120.0 { x } else { view.right() };
-            if !words.lines.is_empty() && r.left() > before + 90.0 {
-                let on = match (first, self.hw_on) {
-                    (false, _) => second.lyrics,
-                    (true, true) => self.hw_lyrics,
-                    (true, false) => self.tab_lyrics,
-                };
-                if press(r, 4, highway::LYRICS_KEY, "", on) {
-                    let act = match (first, self.hw_on) {
-                        (false, _) => "second_lyrics",
-                        (true, true) => super::HW_LYRICS,
-                        (true, false) => super::TAB_LYRICS,
-                    };
-                    self.acts.push(act.into());
-                }
-                keys_left = r.left();
-            }
-            let (left, right, y) = if slim {
-                let left = if space < 120.0 { view.right() + 6.0 } else { x };
-                (left, keys_left - 8.0, row.bottom() - 13.0)
-            } else {
-                (view.right() + 8.0, keys_left - 8.0, cy)
-            };
-            let scorer = if first { &self.scorer } else { &second.scorer };
-            let detail = if !first
-                && let Some((error, at)) = &second.error
-                && at.elapsed().as_secs() < 4
-            {
-                error.clone()
-            } else if !first && second.rig.capture.is_none() {
-                format!("{}  ·  {}", second.tuning, second.rig.message())
-            } else {
-                let score = format!("{} pts  ·  {:.0}%", scorer.score(), scorer.accuracy() * 100.0);
-                if right - left > 240.0 {
-                    let tuning = if first {
-                        self.chart.arr.tuning_name()
-                    } else {
-                        second.tuning.clone()
-                    };
-                    format!("{score}  ·  {tuning}  ·  {} streak", scorer.streak)
-                } else {
-                    score
-                }
-            };
-            txt(
-                p,
-                &detail,
-                pos2((left + right) / 2.0, y),
-                13.0,
-                th.text_2,
-                700,
-                Align2::CENTER_CENTER,
-                Some((right - left).max(0.0)),
-            );
+            right = r.left() - gap;
         }
-        if audio {
-            second.rig.toggle_panel();
-        }
-        if second.rig.panel {
-            let area = ui.ctx().content_rect();
-            let centre = pos2(well.center().x.max(area.left() + 300.0), well.center().y);
-            let panel = Rect::from_center_size(centre, vec2(580.0, 324.0));
-            let top = Rect::from_min_size(panel.min, vec2(580.0, 76.0));
-            qrs_ui::paint::card(p, top, 15.0, true);
-            txt(
+        let mut left = row.left();
+        if cap {
+            caps(
                 p,
-                "PLAYER 2",
-                pos2(top.left() + 20.0, top.center().y),
-                15.0,
-                th.accent_ink,
-                800,
+                "LAYOUT",
+                pos2(left, row.center().y),
+                11.0,
                 Align2::LEFT_CENTER,
                 None,
             );
-            let (volume, toggle) = Self::mix_dial(
-                ui,
-                st,
-                pos2(top.right() - 20.0, top.center().y),
-                true,
-                Some(("GUITAR", second.rig.muted())),
-            );
-            Self::mix_dial(ui, st, pos2(volume.left() - 18.0, top.center().y), true, None);
-            if toggle {
-                second.rig.mute(st);
-            }
-            second.rig.draw(ui, panel.translate(vec2(0.0, 36.0)), st);
+            left += caption;
         }
-        if let Some(second) = &mut self.second {
-            second.size_card(ui, st, well, false);
+        let seg = Rect::from_min_max(
+            pos2(left, row.top()),
+            pos2((left + natural(icons)).min(right), row.bottom()),
+        );
+        let labels = Layout::ALL.map(Layout::label);
+        let so = Segmented {
+            size: 13.0,
+            pad: 3.0,
+            r: 14.0,
+            inner_r: 11.0,
+            ..Segmented::new(&labels, Layout::ALL.iter().position(|l| *l == layout))
+        };
+        let pictures = [Icon::Widget, Icon::Stacked, Icon::Beside];
+        let so = qrs_ui::widgets::fit_segmented(ctx, seg.width(), so, icons.then_some(&pictures[..]));
+        let (_, picked) = segmented(ui, seg, "duet-layouts", &so);
+        if let Some(l) = picked.map(|i| Layout::ALL[i]).filter(|l| *l != layout) {
+            l.save(st);
+            ctx.request_repaint();
         }
-        self.change_second_part(st, next);
+        let over = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|h| seg.contains(h));
+        if over {
+            out.tip = Some((
+                qrs_ui::tip::Tip::new(highway::LAYOUT_TIP).keys("F6"),
+                pos2(seg.left(), seg.bottom() + px(8.0)),
+                Align2::LEFT_TOP,
+            ));
+        }
+        self.acts.extend(out.acts.into_iter().map(String::from));
+        if out.tip.is_some() {
+            self.tip = out.tip;
+        }
+        let room = Rect::from_min_max(pos2(seg.right(), row.top()), pos2(right, row.bottom()));
+        self.split.said = if room.width() >= px(260.0) { room } else { row };
+    }
+}
+
+impl SecondPlayer {
+    /// Their Audio panel over a shared window, whose it is and their volumes at its top.
+    fn audio_over(&mut self, ui: &mut Ui, st: &mut AppState, well: Rect) {
+        let area = ui.ctx().content_rect();
+        let centre = pos2(well.center().x.max(area.left() + 300.0), well.center().y);
+        let panel = Rect::from_center_size(centre, vec2(580.0, 324.0));
+        let top = Rect::from_min_size(panel.min, vec2(580.0, 88.0));
+        qrs_ui::paint::card(ui.painter(), top, 15.0, true);
+        txt(
+            ui.painter(),
+            "PLAYER 2",
+            pos2(top.left() + 20.0, top.center().y),
+            15.0,
+            t().accent_ink,
+            800,
+            Align2::LEFT_CENTER,
+            None,
+        );
+        self.volumes(ui, st, pos2(top.right() - 12.0, top.center().y));
+        self.rig.draw(ui, panel.translate(vec2(0.0, 42.0)), st);
     }
 }
 
@@ -862,55 +925,25 @@ fn at_start(chart: &Chart, now: f64) -> bool {
     now <= 0.0 || now < chart.first_note - 0.5
 }
 
-fn split_rects(well: Rect, layout: Layout) -> [Rect; 2] {
-    let mut first = well;
-    let mut second = well;
-    let mid = well.center();
+/// A half's corners, as the solo views'.
+const ROUND: f32 = 24.0;
+
+/// The bar over the halves of a shared window, with the gap under it.
+const BAR_H: f32 = 40.0;
+
+fn split_rects(view: Rect, layout: Layout) -> [Rect; 2] {
+    let mut first = Rect::from_min_max(pos2(view.left(), view.top() + px(BAR_H)), view.max);
+    let mut second = first;
+    let mid = first.center();
+    let gap = px(4.0);
     if layout == Layout::Stacked {
-        first.max.y = mid.y - 2.0;
-        second.min.y = mid.y + 2.0;
+        first.max.y = snap(mid.y - gap);
+        second.min.y = second.max.y - first.height();
     } else {
-        first.max.x = mid.x - 2.0;
-        second.min.x = mid.x + 2.0;
+        first.max.x = snap(mid.x - gap);
+        second.min.x = second.max.x - first.width();
     }
     [first, second]
-}
-
-/// A split view's half narrower than this has its header in two rows.
-const SLIM: f32 = 760.0;
-
-fn header_height(width: f32) -> f32 {
-    if width < 380.0 {
-        64.0
-    } else if width < SLIM {
-        58.0
-    } else {
-        42.0
-    }
-}
-
-pub(super) fn split_stages(well: Rect, layout: Layout) -> [Rect; 2] {
-    split_rects(well, layout).map(|mut r| {
-        r.min.y += header_height(r.width());
-        r
-    })
-}
-
-/// The active segment is a no-op, so clicking Tab twice cannot switch back to Highway.
-fn view_switch(ui: &Ui, rect: Rect, first: bool, highway: bool) -> bool {
-    let selected = usize::from(highway);
-    let options = Segmented {
-        size: 12.0,
-        pad: 3.0,
-        gap: 2.0,
-        r: 14.0,
-        inner_r: 11.0,
-        widths: Some(vec![(rect.width() - 8.0) * 0.36, (rect.width() - 8.0) * 0.64]),
-        ..Segmented::new(&["Tab", "Highway"], Some(selected))
-    };
-    segmented(ui, rect, ("duet-view", first), &options)
-        .1
-        .is_some_and(|choice| choice != selected)
 }
 
 impl SecondPlayer {
@@ -1044,9 +1077,9 @@ mod tests {
                 .textures_delta
                 .clear();
         };
-        let click = |h: &mut H, first: bool, highway: bool| {
+        let click = |h: &mut H, first: bool| {
             frame(h, vec![]);
-            let id = egui::Id::new((egui::Id::new(("duet-view", first)), usize::from(highway)));
+            let id = egui::Id::new((if first { "p1-tool" } else { "p2-tool" }, "view"));
             let pos = ctx.read_response(id).unwrap().rect.center();
             let button = |pressed| Event::PointerButton {
                 pos,
@@ -1066,11 +1099,11 @@ mod tests {
             layout.save(&mut h.st);
             frame(&mut h, vec![]);
             assert_eq!(views(&h), (true, true));
-            click(&mut h, false, false);
+            click(&mut h, false);
             assert_eq!(views(&h), (true, false));
-            click(&mut h, true, false);
+            click(&mut h, true);
             assert_eq!(views(&h), (false, false));
-            let [one, two] = split_stages(h.p.well, layout);
+            let [one, two] = h.p.split.halves;
             let second = h.p.second.as_ref().unwrap();
             assert!(h.p.tab.cur_rows.0.is_positive() && one.contains_rect(h.p.tab.cur_rows.0));
             assert!(second.tab.cur_rows.0.is_positive() && two.contains_rect(second.tab.cur_rows.0));
@@ -1202,7 +1235,7 @@ mod tests {
                 assert_eq!(h.p.tab_full, full);
                 assert_eq!(h.p.well == area, full);
                 assert_eq!(h.p.split_layout(&h.st), Some(layout));
-                for half in split_rects(h.p.well, layout) {
+                for half in h.p.split.halves {
                     let count = out
                         .shapes
                         .iter()
@@ -1225,7 +1258,7 @@ mod tests {
 
     #[test]
     fn full_view_and_full_screen_are_two_keys_in_every_view() {
-        for (hw_on, duet) in [(false, false), (true, false), (true, true)] {
+        for (hw_on, duet) in [(false, false), (true, false), (true, true), (false, true)] {
             let mut h = H::new();
             let ctx = h.st.ctx.clone();
             qrs_ui::text::install(&ctx);
@@ -1236,7 +1269,7 @@ mod tests {
             }
             h.settle();
             let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 574.0));
-            let bar = if hw_on { "hw-tool" } else { "tab-tool" };
+            let bar = if hw_on || duet { "hw-tool" } else { "tab-tool" };
             // what a click asked of the window
             let click = |h: &mut H, id: &'static str| {
                 let mut asked = Vec::new();
@@ -1390,10 +1423,12 @@ mod tests {
                         lines: &h.p.lyrics,
                         starts: &h.p.lyric_starts,
                     },
+                    split: None,
                 };
                 let asked = second.surface(ui, &mut h.st, area, &on);
                 all.part = asked.part.or(all.part);
                 all.full |= asked.full;
+                all.layout |= asked.layout;
             })
             .textures_delta
             .clear();
@@ -1485,17 +1520,21 @@ mod tests {
                     .textures_delta
                     .clear();
             }
-            for i in 0..2_usize {
-                let key = ctx.read_response(egui::Id::new(("duet", i, 4)));
-                assert!(key.is_some(), "{layout:?}: no key for player {}", i + 1);
+            for who in ["p1-tool", "p2-tool"] {
+                let key = ctx.read_response(egui::Id::new((who, "lyrics")));
+                assert!(key.is_some(), "{layout:?}: no key for {who}");
             }
         }
     }
 
     fn drag(from: egui::Pos2, to: egui::Pos2) -> Vec<Vec<Event>> {
+        drag_by(egui::PointerButton::Primary, from, to)
+    }
+
+    fn drag_by(button: egui::PointerButton, from: egui::Pos2, to: egui::Pos2) -> Vec<Vec<Event>> {
         let button = |pos, pressed| Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
@@ -1584,6 +1623,8 @@ mod tests {
             let full = h.st.ctx.read_response(egui::Id::new(("p2-tool", "window_full")));
             let at = full.unwrap().rect.center();
             assert!(window_frames(&mut h, size, drag(at, at)).full);
+            let layout = click_on(&h, ("p2-tool", "duet_layout"));
+            assert!(window_frames(&mut h, size, layout).layout, "{size:?}");
 
             set_open(&mut h.st.config, Page::Second, "sound", false);
             set_open(&mut h.st.config, Page::Second, "part", true);
@@ -1671,6 +1712,183 @@ mod tests {
         }
     }
 
+    /// One frame after another of the main window, as big as in the app.
+    fn main_frames(h: &mut H, size: egui::Vec2, all: Vec<Vec<Event>>) -> Rect {
+        let ctx = h.st.ctx.clone();
+        let area = Rect::from_min_size(egui::Pos2::ZERO, size / crate::app::scale_for(size));
+        for events in all {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                predicted_dt: 0.1,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area))
+                .textures_delta
+                .clear();
+            h.p.update(&mut h.st);
+        }
+        area
+    }
+
+    const MAIN: [egui::Vec2; 4] = [
+        vec2(980.0, 574.0),
+        vec2(1280.0, 720.0),
+        vec2(1440.0, 900.0),
+        vec2(1920.0, 1028.0),
+    ];
+
+    #[test]
+    fn a_pan_knob_goes_finely_with_ctrl_and_moves_the_others_with_the_right_button() {
+        use crate::duet;
+        use egui::PointerButton::Secondary;
+        let ctrl = |on: bool| {
+            vec![vec![Event::ModifiersChanged(if on {
+                egui::Modifiers::CTRL
+            } else {
+                egui::Modifiers::NONE
+            })]]
+        };
+        for second in [false, true] {
+            let mut h = H::new();
+            qrs_ui::text::install(&h.st.ctx.clone());
+            h.st.config.set(duet::LAYOUT_KEY, "stacked");
+            h.p.join_second(&mut h.st);
+            crate::player::dock::set_open(&mut h.st.config, dock::Page::Second, "sound", true);
+            let frames = |h: &mut H, all| {
+                if second {
+                    window_frames(h, vec2(1366.0, 768.0), all);
+                } else {
+                    main_frames(h, vec2(1366.0, 768.0), all);
+                }
+            };
+            let pans = |h: &H| [false, true].map(|p| duet::pan(&h.st.config, p));
+            let (own, other) = (usize::from(second), usize::from(!second));
+            frames(&mut h, vec![vec![]; 8]);
+            let id = egui::Id::new(("mix-dial", second, true));
+            let at = h.st.ctx.read_response(id).unwrap().rect.center();
+            let to = at + vec2(0.0, 30.0);
+            frames(&mut h, drag(at, to));
+            let plain = pans(&h)[own];
+            assert!(plain < -0.2 && pans(&h)[other] == 0.0, "{:?}", pans(&h));
+
+            duet::set_pan(&mut h.st, second, 0.0);
+            frames(&mut h, ctrl(true));
+            frames(&mut h, drag(at, to));
+            frames(&mut h, ctrl(false));
+            let fine = pans(&h)[own];
+            assert!(
+                (fine - plain * crate::pan::FINE_RATE).abs() < 0.011,
+                "{fine} of {plain}"
+            );
+
+            duet::set_pan(&mut h.st, second, 0.0);
+            let mut held = drag_by(Secondary, at, to);
+            let let_go = held.split_off(3);
+            frames(&mut h, held);
+            assert_eq!(pans(&h)[own], plain);
+            assert_eq!(pans(&h)[other], -plain);
+            frames(&mut h, let_go);
+            frames(&mut h, drag(at, to));
+            assert_eq!(pans(&h)[other], -plain, "the left button leaves it alone");
+        }
+    }
+
+    #[test]
+    fn in_a_shared_window_each_half_holds_its_own_keys_and_panels() {
+        for size in MAIN {
+            for layout in [Layout::Stacked, Layout::SideBySide] {
+                for (hw_on, full) in [(true, false), (true, true), (false, false), (false, true)] {
+                    let at = format!("{size:?} {layout:?} highway={hw_on} full={full}");
+                    let mut h = H::new();
+                    qrs_ui::text::install(&h.st.ctx.clone());
+                    sing(&mut h);
+                    layout.save(&mut h.st);
+                    h.p.join_second(&mut h.st);
+                    h.p.hw_on = hw_on;
+                    h.p.second.as_mut().unwrap().hw_on = hw_on;
+                    h.p.tab_full = full;
+                    let area = main_frames(&mut h, size, vec![vec![]; 10]);
+                    let [one, two] = h.p.split.halves;
+                    assert!(area.contains_rect(one) && area.contains_rect(two) && !one.intersects(two));
+                    let key = |bar: &'static str, id: &'static str| {
+                        let key = h.st.ctx.read_response(egui::Id::new((bar, id)));
+                        key.unwrap_or_else(|| panic!("{at}: no {id} in {bar}")).rect
+                    };
+                    for (bar, half) in [("p1-tool", one), ("p2-tool", two)] {
+                        for id in ["view", "part"] {
+                            assert!(half.contains_rect(key(bar, id)), "{at}: {bar} {id}");
+                        }
+                    }
+                    for id in ["tab_full", "window_full"] {
+                        let r = key("hw-tool", id);
+                        assert!(area.contains_rect(r) && r.bottom() <= one.top(), "{at}: {id}");
+                    }
+                    // Player 1's own panels only where the column beside the view doesn't show the same
+                    let docks = [&h.p.dock_hw, &h.p.dock_tab];
+                    let first = docks[usize::from(!hw_on)];
+                    assert_eq!(first.card("score").is_some(), full, "{at}");
+                    assert_eq!(first.card("shapes").is_some(), full, "{at}");
+                    let second = &h.p.second.as_ref().unwrap().chrome.dock;
+                    for id in ["score", "shapes", "sound"] {
+                        assert!(second.card(id).is_some(), "{at}: Player 2's {id}");
+                    }
+                    for (dock, half) in [(first, one), (second, two)] {
+                        for card in dock.standing() {
+                            assert!(half.contains_rect(card), "{at}: {card:?} out of {half:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_bar_picks_a_layout_and_the_part_keys_a_part() {
+        for size in MAIN {
+            for layout in [Layout::Stacked, Layout::SideBySide] {
+                let mut h = H::new();
+                qrs_ui::text::install(&h.st.ctx.clone());
+                h.p.entry.path = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../qrs-formats/tests/fixtures/feedpak/extended.feedpak"
+                )
+                .into();
+                let mut bass = h.p.entry.arrangements[0].clone();
+                (bass.key, bass.name) = ("bass".into(), "Bass".into());
+                h.p.entry.arrangements.push(bass);
+                layout.save(&mut h.st);
+                h.p.join_second(&mut h.st);
+                h.settle();
+                main_frames(&mut h, size, vec![vec![]; 4]);
+                let first = h.p.part_key.clone();
+                let second = h.p.second.as_ref().unwrap().part;
+                let click = click_on(&h, ("p2-tool", "part"));
+                main_frames(&mut h, size, click);
+                assert!(
+                    h.p.second.as_ref().unwrap().chrome.part_open,
+                    "{size:?} {layout:?}"
+                );
+                h.key(Key::Escape);
+                assert!(!h.p.second.as_ref().unwrap().chrome.part_open);
+                let click = click_on(&h, ("p1-tool", "part"));
+                main_frames(&mut h, size, click);
+                assert!(h.p.split.part_open, "{size:?} {layout:?}");
+                main_frames(&mut h, size, vec![vec![]; 2]);
+                let click = click_on(&h, ("p1_parts", 1_usize));
+                main_frames(&mut h, size, click);
+                assert_ne!(h.p.part_key, first, "{size:?} {layout:?}");
+                assert_eq!(h.p.second.as_ref().unwrap().part, second);
+
+                let to = 3 - Layout::ALL.iter().position(|l| *l == layout).unwrap();
+                main_frames(&mut h, size, vec![vec![]; 2]);
+                let click = click_on(&h, (egui::Id::new("duet-layouts"), to));
+                main_frames(&mut h, size, click);
+                assert_eq!(Layout::load(&h.st.config), Layout::ALL[to], "{size:?}");
+            }
+        }
+    }
+
     #[test]
     fn player_twos_tab_fills_the_window_and_the_volume_stays_beside_the_audio_panel() {
         use crate::player::dock::{Page, set_open};
@@ -1702,6 +1920,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn click_on(h: &H, id: impl std::hash::Hash + std::fmt::Debug) -> Vec<Vec<Event>> {
         let at = h.st.ctx.read_response(egui::Id::new(id)).expect("drawn");
         drag(at.rect.center(), at.rect.center())
@@ -1728,7 +1947,7 @@ mod tests {
             ] {
                 h.p.second.as_mut().unwrap().hw_on = hw_on;
                 window_frames(&mut h, size, vec![vec![]; 4]);
-                let key = click_on(&h, ("size-key", "p2"));
+                let key = click_on(&h, ("size-key", "p2-tool"));
                 window_frames(&mut h, size, key);
                 assert!(h.p.second.as_ref().unwrap().chrome.size_open, "{size:?}");
                 window_frames(&mut h, size, vec![vec![]; 2]);
@@ -1773,7 +1992,7 @@ mod tests {
             h.p.second.as_mut().unwrap().hw_on = true;
             let strings = |h: &H| (h.p.highway.invert, h.p.second.as_ref().unwrap().highway.invert);
             window_frames(&mut h, size, vec![vec![]; 4]);
-            let key = click_on(&h, ("size-key", "p2"));
+            let key = click_on(&h, ("size-key", "p2-tool"));
             window_frames(&mut h, size, key);
             window_frames(&mut h, size, vec![vec![]; 2]);
             let switch = click_on(&h, ("p2-size-pop", "strings"));
@@ -1820,7 +2039,7 @@ mod tests {
                 frames(&mut h, vec![vec![]; 3]);
                 let sizes = |h: &H| (h.p.highway.size, h.p.second.as_ref().unwrap().highway.size);
                 assert_eq!(sizes(&h), (1, 1));
-                let ev = click_on(&h, ("size-key", "split-2"));
+                let ev = click_on(&h, ("size-key", "p2-tool"));
                 frames(&mut h, ev);
                 frames(&mut h, vec![vec![]; 2]);
                 let ev = click_on(&h, (egui::Id::new(("p2-size-pop", "Note size")), 2_usize));
@@ -1832,7 +2051,7 @@ mod tests {
                 assert_eq!(strings(&h), (false, true), "{size:?} {layout:?}");
                 h.key(Key::Escape);
                 assert!(!h.p.second.as_ref().unwrap().chrome.size_open);
-                let ev = click_on(&h, ("size-key", "split-1"));
+                let ev = click_on(&h, ("size-key", "p1-tool"));
                 frames(&mut h, ev);
                 frames(&mut h, vec![vec![]; 2]);
                 let ev = click_on(&h, (egui::Id::new(("size-pop", "Note size")), 0_usize));

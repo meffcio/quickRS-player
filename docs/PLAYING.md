@@ -610,8 +610,11 @@ there, or *Player 1* / *Player 2* at the top of the room. The sounds you save
 are there for both. Neither player's tone changes the other's.
 
 **The screen.** *Two windows* (drag Player 2's to another monitor, `F11`
-makes it full screen), *Stacked* or *Side by side*; `F6` or the *Layout* key changes it as you
-play. Each has their own tab or highway: `V` switches Player 1's and `Shift+V`
+makes it full screen), *Stacked* or *Side by side*. Change it as you play with
+`F6` or the *Layout* key, which both windows have; in a shared window the bar
+over the two halves has the layouts, *Full view* and *Full screen*. Player 2's
+score and shapes are on their side; Player 1's are in the side column, and on
+their half in full view. Each has their own tab or highway: `V` switches Player 1's and `Shift+V`
 Player 2's. The lyrics are each player's own too: the *Lyrics* key on their
 side, or `Y` and `Shift+Y`. In Player 2's own window its keys act on their side
 only (`V`, `Y`, `A` the next part, `I` the strings, `M` mute, `G` their input
@@ -621,10 +624,11 @@ and *Tab size* are their own too, and start as Player 1's until they change them
 position are in the main window.
 
 **Volume and pan.** Player 2's volume is in Settings, and a knob in the duet.
-Each guitar can sit to the left or right, in a duet only: double-click a pan
-control for the middle. In Settings, hold `Ctrl` as you drag a pan for fine
-steps, and drag it with the right button to mirror it: one player goes left as
-the other goes right. The backing track keeps its stereo mix.
+Each guitar can sit to the left or right, in a duet and in the menus; in a song
+you play alone, yours is in the middle. Double-click a pan for the middle. On
+the *PAN* knobs and in Settings, hold `Ctrl` as you drag for fine steps, and
+drag with the right button to mirror it: one player goes left as the other goes
+right, and a small card shows both. The backing track keeps its stereo mix.
 
 **Leaving.** If Player 2 has to stop (a cable gives up), *Leave song* in their
 *Audio* panel (`G`), or closing their window, lets Player 1 play on alone. They

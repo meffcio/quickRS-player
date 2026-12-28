@@ -2001,7 +2001,9 @@ impl SettingsView {
                 self.acts.push(format!("set{kind}:0.5{mirror}"));
                 self.acts.push("saveconfig".into());
             }
-            resp.tip(two::PAN_TIP);
+            if !(self.slider == Some(kind) && crate::pan::mirrors(ui)) {
+                resp.tip(two::PAN_TIP);
+            }
         }
         widgets::slider(&p, groove, u, pan.then_some(0.5), 28.0, hot, None);
         let h = groove.max.y + knob_r - y;

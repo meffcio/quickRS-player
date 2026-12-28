@@ -60,6 +60,7 @@ mod namcheck;
 mod notewidget;
 #[cfg(feature = "shots")]
 mod opentime;
+mod pan;
 mod pdf;
 mod pedalboard;
 mod pedalfaces;

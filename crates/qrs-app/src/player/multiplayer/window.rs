@@ -1,30 +1,31 @@
-//! Player 2's own window: their highway or tab from edge to edge, and over it what Player 1's full screen has, drawn
-//! by the same code (`dock.rs`): a see-through toolbar at the top right, and small panels that fold to pills. The two
-//! windows look alike, and nothing takes a strip of the window for itself.
-use eframe::egui::{self, Align2, CursorIcon, Rect, Sense, Ui, pos2, vec2};
+//! Player 2's own window, or their half of a shared one: their highway or tab from edge to edge, and over it what
+//! Player 1's full screen has, drawn by the same code (`dock.rs`): a see-through toolbar at the top right, and small
+//! panels that fold to pills. The two players' views look alike, and nothing takes a strip of theirs for itself.
+use eframe::egui::{self, Align2, Rect, Ui, pos2, vec2};
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
-use qrs_ui::theme::{is_dark, t};
-use qrs_ui::tip::Tip;
-use qrs_ui::units::{px, snap};
-use qrs_ui::widgets::{ButtonStyle, button, interact};
+use qrs_ui::theme::{in_art, t};
+use qrs_ui::units::{pixels, px, snap};
+use qrs_ui::widgets::{ButtonStyle, button};
 
 use super::super::dock::{self, Card, Dock, PART, Page};
-use super::super::highway::{self, HW_SIZE_TIP, Hud, HwOut, LYRICS_KEY, lyrics_tip, word_key, word_key_w};
+use super::super::highway::{self, Hud};
 use super::super::shapes_tile::{self, Shapes};
 use super::super::tiles::{Words, hw_lyric_room, keep_left_of};
-use super::super::{AppState, Nota, PlayerView, draw_tip, sizepop, txt};
+use super::super::{AppState, Nota, PlayerView, caps, draw_tip, sizepop, txt};
 use super::SecondPlayer;
+use super::tools::{self, Tools};
 
 const SCORE: &str = "score";
 const SOUND: &str = "sound";
 
-/// The tab's key back to the bar being played.
-const FOLLOW: &str = "Follow";
-
 /// The open panels' width.
 const SCORE_W: f32 = 330.0;
-const SOUND_W: f32 = 410.0;
+const SOUND_W: f32 = 440.0;
+const SOUND_H: f32 = 112.0;
+
+/// Lyrics with less room than this beside the panels go under them.
+const WORDS_W: f32 = 240.0;
 
 /// The Audio panel's height, with the room it keeps from the window's edge.
 const AUDIO_H: f32 = 256.0;
@@ -40,6 +41,9 @@ pub(super) struct Chrome {
     /// The size card is open, and the key it hangs from (on this window's toolbar or the split view's).
     pub(super) size_open: bool,
     pub(super) size_key: Rect,
+    /// The song's parts are open under the toolbar's part key (a shared window's: its own has a panel for them).
+    pub(super) part_open: bool,
+    part_key: Rect,
     /// Where the window is on the screen.
     pub(super) place: super::place::Place,
     /// Screenshots: the window is drawn over the main one.
@@ -54,6 +58,8 @@ impl Default for Chrome {
             over: Vec::new(),
             size_open: false,
             size_key: Rect::NOTHING,
+            part_open: false,
+            part_key: Rect::NOTHING,
             place: Default::default(),
             #[cfg(feature = "shots")]
             shot: false,
@@ -77,6 +83,8 @@ pub(super) struct Shared<'a> {
     pub(super) nota: Nota,
     pub(super) loop_ab: Option<(f64, f64)>,
     pub(super) words: Words<'a>,
+    /// The room their cards may take, the whole of what the two players share. None: this window is theirs alone.
+    pub(super) split: Option<Rect>,
 }
 
 /// What was clicked that the window or the player must do.
@@ -84,30 +92,63 @@ pub(super) struct Shared<'a> {
 pub(super) struct Asked {
     pub(super) part: Option<usize>,
     pub(super) full: bool,
+    /// The next layout of the duet.
+    pub(super) layout: bool,
 }
 
 impl SecondPlayer {
-    /// The whole window.
+    /// Their whole window, or their half of a shared one.
     pub(super) fn surface(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect, on: &Shared) -> Asked {
+        // (on the tab, clear of its scrollbar and the lock over it)
+        let page = view_room(area, self.hw_on);
+        let label = self.label.clone();
+        let tools = Tools {
+            second: true,
+            hw_on: self.hw_on,
+            light: self.highway.backdrop.is_light(),
+            part: on.split.is_some().then_some(label.as_str()),
+            follow: (!self.hw_on).then_some(self.tab.follow),
+            lyrics: (!on.words.lines.is_empty()).then_some(self.lyrics),
+            window: on.split.is_none(),
+            size_open: self.chrome.size_open,
+            part_open: self.chrome.part_open,
+        };
+        let bar = tools.place(ui.ctx(), page);
+        self.tab.plate = Some(bar.plate);
+        self.draw_view(ui, area, on.now, on.playing, on.nota, on.loop_ab, on.words);
+        if on.split.is_some() && self.hw_on {
+            highway::round_corners(ui.painter(), area, px(super::ROUND));
+        }
+        // (over a dark stage the smoked glass in every theme, as Player 1's)
+        if self.hw_on && !self.highway.backdrop.is_light() {
+            in_art(|| self.over_view(ui, st, (area, page), &tools, &bar, on))
+        } else {
+            self.over_view(ui, st, (area, page), &tools, &bar, on)
+        }
+    }
+
+    /// The toolbar, the panels and the words over their view.
+    fn over_view(
+        &mut self,
+        ui: &mut Ui,
+        st: &mut AppState,
+        (area, page): (Rect, Rect),
+        tools: &Tools,
+        bar: &tools::Bar,
+        on: &Shared,
+    ) -> Asked {
         let ctx = ui.ctx().clone();
         let mut asked = Asked::default();
-        // (on the tab, clear of its scrollbar and the lock over it)
-        let page = if self.hw_on {
-            area
-        } else {
-            Rect::from_min_max(area.min, pos2(area.right() - 34.0, area.bottom()))
-        };
-        let bar = self.toolbar_rect(&ctx, page, !on.words.lines.is_empty());
         let plate = bar.plate;
-        self.tab.plate = Some(plate);
-        self.draw_view(ui, area, on.now, on.playing, on.nota, on.loop_ab, on.words);
+        let bounds = on.split.unwrap_or(area);
         let streak = self.draw_streak(ui, area);
 
         self.shapes_pill = self.shapes_view().prepare(&st.config, on.now);
         let cards = self.cards(st, on);
         let mut shapes_tip = None;
         // the Audio panel goes under the pills, so the volume stays in reach
-        let audio = self.rig.panel.then(|| {
+        // (in a shared window it's over both halves: `draw_split`)
+        let audio = (self.rig.panel && on.split.is_none()).then(|| {
             let top = (area.top() + px(102.0))
                 .min(area.bottom() - AUDIO_H)
                 .max(area.top());
@@ -141,16 +182,18 @@ impl SecondPlayer {
         }
         docked.place_or_fold(&ctx, &st.config, Page::Second, spots, &avoid, &cards);
         let pop = if self.chrome.size_open {
-            sizepop::card_rect(self.chrome.size_key, sizepop::card_rows(self.hw_on), area)
+            sizepop::card_rect(self.chrome.size_key, sizepop::card_rows(self.hw_on), bounds)
+        } else if self.chrome.part_open {
+            tools::part_rect(self.chrome.part_key, on.parts.len(), bounds)
         } else {
             Rect::NOTHING
         };
-        let room = hw_lyric_room(area, self.highway.sky, docked.rects());
+        let room = words_room(area, self.highway.sky, &docked);
         let room = keep_left_of(room, pop.is_positive().then_some(pop));
         self.words_over(ui, on.words, area, room, on.now);
         let mut owner = |id: &'static str, ui: &Ui, r: Rect| match id {
             SCORE => self.score_card(ui, r),
-            SOUND => self.sound_card(ui, st, r),
+            SOUND => self.sound_card(ui, st, r, on.split.is_none()),
             shapes_tile::KEY => {
                 let (h, tip) = self.shapes_view().draw_panel(ui, st, r, on.now, "p2-shapes-src");
                 shapes_tip = tip;
@@ -174,15 +217,38 @@ impl SecondPlayer {
         self.chrome.over.push(plate);
         self.chrome.dock = docked;
 
-        let tip = self.toolbar(ui, st, &bar, &mut asked);
+        let mut did = tools.draw(ui, bar);
+        self.chrome.size_key = did.size_key.unwrap_or(Rect::NOTHING);
+        self.chrome.part_key = did.part_key.unwrap_or(Rect::NOTHING);
+        self.chrome.size_open ^= did.size;
+        self.chrome.part_open = (self.chrome.part_open ^ did.part) && did.part_key.is_some();
+        (asked.full, asked.layout) = (did.full, did.layout);
+        if did.follow {
+            self.tab.follow = true;
+            self.tab.jump = true;
+        }
+        if did.lyrics {
+            self.toggle_lyrics(st);
+        }
+        if did.view {
+            self.toggle_view(st);
+        }
+        let tip = did.tip.take();
         let left = streak.map_or(area.left() + px(16.0), |r| r.right() + px(8.0));
         self.notice(ui, pos2(left, area.top() + px(12.0)), plate.left() - px(12.0), on);
         if let Some(r) = audio {
             self.rig.draw(ui, r, st);
         } else if let Some((tip, pos, anchor)) = tip.or(painted.tip).or(shapes_tip) {
-            draw_tip(ui.painter(), &tip, pos, anchor, area);
+            draw_tip(ui.painter(), &tip, pos, anchor, bounds);
         }
-        self.size_card(ui, st, area, true);
+        self.size_card(ui, st, bounds, on.split.is_none());
+        if self.chrome.part_open {
+            let parts = (on.parts, self.part, 0);
+            let (key, open) = (self.chrome.part_key, &mut self.chrome.part_open);
+            let about = (self.tuning.as_str(), on.now);
+            let picked = tools::part_card(ui, "p2_parts", key, bounds, parts, about, open);
+            asked.part = picked.or(asked.part);
+        }
         asked
     }
 
@@ -272,9 +338,9 @@ impl SecondPlayer {
             pill,
             longest: Vec::new(),
         };
-        vec![
+        let mut cards = vec![
             card(SCORE, "Score", vec2(px(SCORE_W), px(74.0)), score),
-            card(SOUND, "Sound", vec2(px(SOUND_W), px(80.0)), sound),
+            card(SOUND, "Sound", vec2(px(SOUND_W), px(SOUND_H)), sound),
             Card {
                 longest: self.shapes.longest.clone(),
                 ..card(
@@ -284,8 +350,21 @@ impl SecondPlayer {
                     self.shapes_pill.clone(),
                 )
             },
-            card(PART, "Part", dock::part_size(on.parts.len()), self.label.clone()),
-        ]
+        ];
+        // (the Audio panel over a shared window has the volumes at its top)
+        if on.split.is_some() && self.rig.panel {
+            cards.retain(|c| c.id != SOUND);
+        }
+        // (in a shared window the parts hang from the toolbar)
+        if on.split.is_none() {
+            cards.push(card(
+                PART,
+                "Part",
+                dock::part_size(on.parts.len()),
+                self.label.clone(),
+            ));
+        }
+        cards
     }
 
     fn points(&self) -> String {
@@ -322,46 +401,80 @@ impl SecondPlayer {
         px(74.0)
     }
 
-    /// The guitar's volume and pan, the input's level, and the key of the Audio panel (input, tone and amp).
-    fn sound_card(&mut self, ui: &Ui, st: &mut AppState, r: Rect) -> f32 {
+    /// At the left the input's level and the key of the Audio panel, at the right the pan and the volume as Player 1
+    /// has them in the footer.
+    fn sound_card(&mut self, ui: &Ui, st: &mut AppState, r: Rect, own: bool) -> f32 {
         let th = t();
         let p = ui.painter();
-        let cy = r.top() + px(44.0);
+        let pad = px(12.0);
+        let volumes = self.volumes(ui, st, pos2(r.right() - pad, r.top() + px(SOUND_H / 2.0)));
+        let (x, right) = (r.left() + pad, volumes.left() - px(16.0));
+        caps(
+            p,
+            "SOUND",
+            pos2(x, r.top() + px(8.0)),
+            11.0,
+            Align2::LEFT_TOP,
+            None,
+        );
+        caps(
+            p,
+            "INPUT",
+            pos2(x, r.top() + px(34.0)),
+            11.0,
+            Align2::LEFT_TOP,
+            None,
+        );
+        let level = self.rig.capture.as_ref().map_or(0.0, |c| c.level());
+        let meter = Rect::from_min_max(pos2(x, r.top() + px(53.0)), pos2(right, r.top() + px(61.0)));
+        qrs_ui::knobs::led_meter(p, level, meter, if meter.width() < px(120.0) { 10 } else { 18 });
+        let words = "Input, tone, amp";
+        let style = Style::new(14.0, 700, th.text);
+        let whole = text::width(ui.ctx(), words, style) + px(52.0) <= meter.width();
+        let key = Rect::from_min_max(pos2(x, r.top() + px(70.0)), pos2(right, r.top() + px(102.0)));
+        let label = if whole { words } else { "Input" };
+        let active = ButtonStyle {
+            size: 14.0,
+            ..ButtonStyle::active(self.rig.panel)
+        };
+        // (G is a key of their `own` window)
+        let hint = if whole && own { "G" } else { "" };
+        if button(ui, key, "p2_audio", label, hint, active).clicked() {
+            self.rig.toggle_panel();
+        }
+        px(SOUND_H)
+    }
+
+    /// The pan and the volume, ending at `at` (their right middle), on a faint plate of the page's colour: the glass
+    /// they lie on shows through. Returns the plate.
+    pub(super) fn volumes(&mut self, ui: &Ui, st: &mut AppState, at: egui::Pos2) -> Rect {
+        let th = t();
+        let p = ui.painter();
         let label = if self.chart.arr.is_bass { "BASS" } else { "GUITAR" };
-        let at = pos2(r.right() - px(12.0), cy);
-        let (guitar, toggle) = PlayerView::mix_dial(ui, st, at, true, Some((label, self.rig.muted())));
+        let back = p.add(egui::Shape::Noop);
+        let (dial, toggle) =
+            PlayerView::second_volume(ui, st, pos2(at.x - px(6.0), at.y), label, self.rig.muted());
         if toggle {
             self.rig.mute(st);
         }
-        let at = pos2(guitar.left() - px(12.0), cy);
-        let (pan, _) = PlayerView::mix_dial(ui, st, at, true, None);
-        let x = r.left() + px(12.0);
-        let key = Rect::from_min_max(
-            pos2(x, r.top() + px(20.0)),
-            pos2(pan.left() - px(12.0), r.top() + px(52.0)),
+        let line = snap(dial.left() - px(8.0));
+        let size = vec2(px(46.0), px(56.0));
+        let pan = Rect::from_min_size(
+            pos2(snap(line - px(8.0) - size.x), snap(at.y - size.y / 2.0)),
+            size,
         );
-        if button(
-            ui,
-            key,
-            "p2_audio",
-            "Audio",
-            "G",
-            ButtonStyle::active(self.rig.panel),
-        )
-        .clicked()
-        {
-            self.rig.toggle_panel();
-        }
-        let meter = Rect::from_min_size(pos2(x, r.top() + px(62.0)), vec2(key.width(), px(6.0)));
-        p.rect_filled(meter, px(3.0), th.screen);
-        if let Some(capture) = &self.rig.capture {
-            let level = (capture.level().max(0.001).log10() / 3.0 + 1.0).clamp(0.0, 1.0);
-            if level > 0.0 {
-                let lit = Rect::from_min_size(meter.min, vec2(meter.width() * level, meter.height()));
-                p.rect_filled(lit, px(3.0), th.accent);
-            }
-        }
-        px(80.0)
+        PlayerView::draw_pan_knob(ui, st, pan, true);
+        p.line_segment(
+            [pos2(line, at.y - px(20.0)), pos2(line, at.y + px(20.0))],
+            egui::Stroke::new(px(1.0).max(pixels(1.0)), th.line.gamma_multiply(0.7)),
+        );
+        let plate = Rect::from_min_max(
+            pos2(pan.left() - px(8.0), at.y - px(40.0)),
+            pos2(at.x, at.y + px(40.0)),
+        );
+        let faint = egui::epaint::RectShape::filled(plate, px(18.0), th.base.gamma_multiply(0.35));
+        p.set(back, faint);
+        plate
     }
 
     fn part_card(&self, ui: &Ui, r: Rect, on: &Shared, asked: &mut Asked) -> f32 {
@@ -383,156 +496,6 @@ impl SecondPlayer {
             heat,
         };
         self.highway.draw_hud(ui, area)
-    }
-
-    /// `words`: the song has lyrics, so there's a key for them.
-    fn toolbar_rect(&self, ctx: &egui::Context, area: Rect, words: bool) -> Bar {
-        let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
-        let lyrics_w = words.then(|| word_key_w(ctx, LYRICS_KEY));
-        let rest = 2.0 * pad
-            + lyrics_w.map_or(0.0, |w| w + gap)
-            + tag_w(ctx)
-            + gap
-            + PlayerView::rs_highway_w(ctx)
-            + gap
-            + if self.hw_on {
-                0.0
-            } else {
-                word_key_w(ctx, FOLLOW) + gap
-            }
-            + key;
-        let words = if self.hw_on {
-            sizepop::HW_KEY
-        } else {
-            sizepop::TAB_KEY
-        };
-        let full = sizepop::key_w(ctx, Some(words));
-        // (a small window keeps room for the streak and the notice at the left)
-        let (size_label, size_w) = if rest + gap + full <= area.width() - px(230.0) {
-            (Some(words), full)
-        } else {
-            (None, sizepop::key_w(ctx, None))
-        };
-        let w = snap(rest + gap + size_w);
-        let h = snap(key + 2.0 * pad);
-        let at = pos2(snap(area.right() - px(16.0) - w), snap(area.top() + px(12.0)));
-        Bar {
-            plate: Rect::from_min_size(at, vec2(w, h)),
-            size_label,
-            size_w,
-            lyrics_w,
-        }
-    }
-
-    /// The toolbar, as Player 1's highway has it: whose window it is, Tab or Highway, the size key, back to the bar
-    /// being played (the tab's), the lyrics and full screen. Returns the tip to show.
-    fn toolbar(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut AppState,
-        bar: &Bar,
-        asked: &mut Asked,
-    ) -> Option<(Tip, egui::Pos2, Align2)> {
-        let ctx = ui.ctx().clone();
-        let th = t();
-        let plate = bar.plate;
-        interact(ui, plate, "p2-tools", Sense::click()); // (a click between the keys doesn't reach the tab)
-        let over = ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|h| plate.contains(h))
-            || self.chrome.size_open;
-        let solid = ctx.animate_bool_with_time(egui::Id::new("p2-tools-lit"), over, 0.2);
-        let rest = match (is_dark(), self.hw_on) {
-            (true, true) if !self.highway.backdrop.is_light() => 0.4,
-            (true, false) => 0.6,
-            _ => 0.85,
-        };
-        let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(plate));
-        tu.multiply_opacity(rest + (1.0 - rest) * solid);
-        let p = tu.painter().clone();
-        paint::floating(&p, plate, Some(12.0));
-        let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
-        let top = plate.top() + pad;
-        let tip_at = |r: Rect| pos2(r.right(), plate.bottom() + px(8.0));
-        let mut out = HwOut::default();
-
-        let r = Rect::from_min_size(pos2(plate.left() + pad, top), vec2(tag_w(&ctx), key));
-        txt(
-            &p,
-            TAG,
-            r.center(),
-            13.0,
-            th.accent_ink,
-            800,
-            Align2::CENTER_CENTER,
-            None,
-        );
-
-        let r = Rect::from_min_size(
-            pos2(r.right() + gap, top),
-            vec2(PlayerView::rs_highway_w(&ctx), key),
-        );
-        let resp = interact(&tu, r, "p2-view", Sense::click());
-        PlayerView::draw_rs_highway(&p, r, self.hw_on, resp.hovered());
-        if resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-            out.tip = Some((
-                Tip::new("Tab or the RS-style highway").keys("V"),
-                tip_at(r),
-                Align2::RIGHT_TOP,
-            ));
-        }
-        let switch = resp.clicked();
-
-        let r = Rect::from_min_size(pos2(r.right() + gap, top), vec2(bar.size_w, key));
-        let resp = sizepop::size_key(&tu, &p, r, "p2", bar.size_label, self.chrome.size_open);
-        self.chrome.size_key = r;
-        if resp.hovered() && !self.chrome.size_open {
-            let tip = if self.hw_on {
-                HW_SIZE_TIP
-            } else {
-                "Tab size: zoom, bar width, string spacing"
-            };
-            out.tip = Some((Tip::new(tip), tip_at(r), Align2::RIGHT_TOP));
-        }
-        if resp.clicked() {
-            self.chrome.size_open = !self.chrome.size_open;
-        }
-
-        let mut x = r.right() + gap;
-        if !self.hw_on {
-            let r = Rect::from_min_size(pos2(x, top), vec2(word_key_w(&ctx, FOLLOW), key));
-            let resp = word_key(&tu, r, ("p2-tool", "aim"), FOLLOW, self.tab.follow);
-            if resp.hovered() {
-                let tip = Tip::new("Back to the bar being played");
-                out.tip = Some((tip, tip_at(r), Align2::RIGHT_TOP));
-            }
-            if resp.clicked() {
-                self.tab.follow = true;
-                self.tab.jump = true;
-            }
-            x = r.right() + gap;
-        }
-        if let Some(w) = bar.lyrics_w {
-            let r = Rect::from_min_size(pos2(x, top), vec2(w, key));
-            let resp = word_key(&tu, r, ("p2-tool", "lyrics"), LYRICS_KEY, self.lyrics);
-            if resp.hovered() {
-                let tip = Tip::new(lyrics_tip(self.lyrics)).keys("Y");
-                out.tip = Some((tip, tip_at(r), Align2::RIGHT_TOP));
-            }
-            if resp.clicked() {
-                self.toggle_lyrics(st);
-            }
-            x = r.right() + gap;
-        }
-
-        let r = Rect::from_min_size(pos2(x, top), vec2(key, key));
-        out.full_screen_key(&tu, r, "p2-tool", tip_at(r));
-        asked.full |= !out.acts.is_empty();
-        if switch {
-            self.toggle_view(st);
-        }
-        out.tip
     }
 
     /// Top left, only when there's something to say: the song isn't running, or something is wrong.
@@ -573,17 +536,23 @@ impl SecondPlayer {
     }
 }
 
-/// The toolbar's plate, its size key's words (None: its icon alone) and width.
-struct Bar {
-    plate: Rect,
-    size_label: Option<&'static str>,
-    size_w: f32,
-    /// The Lyrics key's width; None: a song without them.
-    lyrics_w: Option<f32>,
+/// What of a player's `area` their toolbar and panels lie on: the highway fills it, the tab has its scrollbar at the
+/// right.
+pub(super) fn view_room(area: Rect, hw_on: bool) -> Rect {
+    if hw_on {
+        area
+    } else {
+        Rect::from_min_max(area.min, pos2(area.right() - 34.0, area.bottom()))
+    }
 }
 
-const TAG: &str = "P2";
-
-fn tag_w(ctx: &egui::Context) -> f32 {
-    snap(text::width(ctx, TAG, Style::new(13.0, 800, t().text)).ceil() + px(12.0))
+/// Where the words go over a highway in `area`: beside the panels, or under them where that leaves too little.
+pub(super) fn words_room(area: Rect, sky: f32, docked: &Dock) -> Rect {
+    let beside = hw_lyric_room(area, sky, docked.rects());
+    if beside.width() >= px(WORDS_W) {
+        return beside;
+    }
+    let under = hw_lyric_room(area, sky, std::iter::empty());
+    let top = docked.rects().map(|r| r.bottom()).fold(under.top(), f32::max);
+    Rect::from_min_max(pos2(under.left(), top.min(under.bottom())), under.max)
 }

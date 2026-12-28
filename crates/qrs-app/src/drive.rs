@@ -8,6 +8,7 @@
 //!   click X Y        move there, press, release (on separate frames, as a hand does)
 //!   move X Y         hover
 //!   drag X Y X2 Y2   press at X Y, move to X2 Y2 with the button held, let go
+//!   rhold X Y X2 Y2  press the right button at X Y, move to X2 Y2 and keep holding it (`rfree X Y` lets go)
 //!   scroll DY        mouse wheel at the pointer, in points (negative scrolls down)
 //!   key NAME         press and release a key (egui's names: Enter, Escape, Tab, F2, ArrowDown, A, ...), with
 //!                    modifiers before it if wanted: `key Ctrl+R`, `key Shift+Enter`, `key Ctrl+Shift+Z`
@@ -295,6 +296,25 @@ impl Driver {
                     self.steps.push_back(Step::Events(vec![Event::PointerMoved(q)]));
                 }
                 self.steps.push_back(Step::Events(vec![button(to, false)]));
+                self.steps.push_back(Step::Until(Instant::now()));
+            }
+            "rhold" | "rfree" => {
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: m,
+                };
+                self.steps.push_back(Step::Events(vec![Event::PointerMoved(p)]));
+                self.steps
+                    .push_back(Step::Events(vec![button(p, cmd == "rhold")]));
+                if cmd == "rhold" {
+                    let to = Pos2::new(at(2), at(3));
+                    for k in 1..=12 {
+                        let q = p + (to - p) * (k as f32 / 12.0);
+                        self.steps.push_back(Step::Events(vec![Event::PointerMoved(q)]));
+                    }
+                }
                 self.steps.push_back(Step::Until(Instant::now()));
             }
             "move" => self.steps.push_back(Step::Events(vec![Event::PointerMoved(p)])),

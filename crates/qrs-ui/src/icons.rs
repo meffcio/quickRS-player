@@ -79,6 +79,10 @@ pub enum Icon {
     Screen,
     /// The widget: a small window over a larger one.
     Widget,
+    /// Two players' views one over the other.
+    Stacked,
+    /// Two players' views side by side.
+    Beside,
     /// About: an i in a ring.
     Info,
     /// Experimental: a flask.
@@ -477,6 +481,14 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
             );
             p.rect(12.5, 12.5, 9.5, 7.5, 0, iu(1.8));
         }
+        Icon::Stacked => {
+            p.rect(3.0, 3.5, 18.0, 7.0, iu(2.0), iu(2.0));
+            p.rect(3.0, 13.5, 18.0, 7.0, iu(2.0), iu(2.0));
+        }
+        Icon::Beside => {
+            p.rect(3.5, 3.0, 7.0, 18.0, iu(2.0), iu(2.0));
+            p.rect(13.5, 3.0, 7.0, 18.0, iu(2.0), iu(2.0));
+        }
         Icon::Info => {
             p.circle(12.0, 12.0, 9.5, iu(2.0));
             p.circle(12.0, 7.6, 1.4, 0);
@@ -597,6 +609,8 @@ mod tests {
             Icon::Knob,
             Icon::Screen,
             Icon::Widget,
+            Icon::Stacked,
+            Icon::Beside,
             Icon::Records,
             Icon::Info,
             Icon::Flask,

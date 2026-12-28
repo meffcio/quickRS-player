@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use super::{Align2, AppState, ButtonStyle, Rect, Ui, button, pos2, t, txt, vec2};
+use super::{Align2, AppState, Rect, Ui, pos2, t, txt, vec2};
 use crate::duet::{self, Amp, BOARD_KEY, Heard, INPUT_KEY, Inputs, MenuStatus, Selection, Tone};
 use crate::pedalboard::SongRig;
 use eframe::egui::Sense;
@@ -14,6 +14,7 @@ use qrs_audio::rt::second::{SecondAmp, SecondCapture};
 use qrs_audio::tone::{Preset, ToneSpec};
 use qrs_audio::{Engine, InputRoute};
 use qrs_formats::Arrangement;
+use qrs_ui::widgets::{ButtonStyle, button};
 use qrs_ui::{paint, widgets};
 
 pub(super) struct Rig {

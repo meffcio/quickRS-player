@@ -21,8 +21,6 @@ const GAP: f32 = 24.0;
 /// After a pan's value in its action: it was set finely (no pull to the middle), and the other player's mirrors it.
 const FINE: &str = " fine";
 pub(super) const MIRROR: &str = " mirror";
-/// How far a pan moves with Ctrl held, of what it does without.
-const FINE_RATE: f32 = 0.2;
 pub(super) const PAN_TIP: &str = "Hold Ctrl as you drag for fine steps. Drag with the right button to mirror \
      the other player's. Double-click to centre.";
 
@@ -109,7 +107,7 @@ impl SettingsView {
                 };
                 duet::set_pan(st, second, to);
                 if arg.contains(MIRROR) {
-                    duet::set_pan(st, !second, 0.0 - duet::pan(&st.config, second));
+                    duet::mirror_pan(st, second);
                 }
             }
             _ => {}
@@ -120,16 +118,13 @@ impl SettingsView {
     /// of the way the pointer moves, from where it is (`u`). Let go of Ctrl and it follows the pointer's moves in
     /// full, without a jump to it. With the right button the other player's mirrors it.
     pub(super) fn pan_dragged(&mut self, ui: &Ui, x: f32, width: f32, to: f32, u: f32) -> String {
-        let (ctrl, right) = ui.input(|i| {
-            let m = i.modifiers;
-            (m.ctrl || m.command, i.pointer.secondary_down())
-        });
+        let (ctrl, right) = (crate::pan::fine(ui), crate::pan::mirrors(ui));
         if ctrl && self.fine_pan.is_none() {
             self.fine_pan = Some((x, u));
         }
         let mut v = to.to_string();
         if let Some((last, at)) = &mut self.fine_pan {
-            let rate = if ctrl { FINE_RATE } else { 1.0 };
+            let rate = if ctrl { crate::pan::FINE_RATE } else { 1.0 };
             *at = (*at + rate * (x - *last) / width.max(1.0)).clamp(0.0, 1.0);
             *last = x;
             v = format!("{at}{FINE}");
@@ -337,7 +332,7 @@ impl SettingsView {
         let ctx = ui.ctx();
         let pad = px(PAD);
         let slider_h = line_h(ctx, 15.0) + px(42.0);
-        let cap_h = line_h(ctx, 13.0) + px(4.0);
+        let cap_h = 2.0 * line_h(ctx, 13.0) + px(4.0);
         let h = 2.0 * pad + Self::h_heading(ctx) + px(44.0 + 22.0 + 10.0) + slider_h + cap_h;
         let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), h));
         let p = ui.painter().clone();
@@ -379,15 +374,21 @@ impl SettingsView {
                 kind,
                 "",
             );
+            if self.slider == Some(kind) && crate::pan::mirrors(ui) {
+                let by = Rect::from_min_size(pos2(x, y), vec2(half, slider_h));
+                let pans = [false, true].map(|second| duet::pan(&st.config, second));
+                crate::pan::mirror_card(ctx, by, i == 1, pans);
+            }
         }
         caption_lines(
             &p,
-            "Start one in your songs: pick a song, then \u{201c}2 players\u{201d} in Pick a part.",
+            "Start one in your songs: pick a song, then \u{201c}2 players\u{201d} in Pick a part. Both \
+             sit there in the menus too; in a song played alone, Player 1 is in the middle.",
             x,
             y + slider_h + px(10.0),
             w,
             13.0,
-            1,
+            2,
         );
         card.max.y
     }
