@@ -26,15 +26,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-mac-${{ github.ref }}
+  group: release-mac-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   mac:
     # the private repo has this file too: macOS minutes are only spent in the public one
     if: github.repository == 'meffcio/quickRS-player'
-    runs-on: macos-15  # macos-14 was retired (2026-11)
-    timeout-minutes: 90
+    # (GitHub is short of arm64 Macs, 2026-12: the same universal app on whichever kind is free first)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     permissions:
       contents: read
     outputs:
@@ -72,10 +77,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Test (native arm64)
-        continue-on-error: true
-        run: cargo test --workspace --no-fail-fast
-
       - name: Build and bundle (universal)
         run: bash tools/mac/bundle.sh
 
@@ -94,12 +95,17 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: quickRS-${{ steps.ver.outputs.version }}-macos-universal
+          name: quickRS-${{ steps.ver.outputs.version }}-macos-universal-${{ matrix.os }}
           path: |
             dist/mac/*.zip
             dist/mac/*.dmg
             dist/mac/SHA256SUMS.txt
           if-no-files-found: error
+
+      # (after the app is up, so it doesn't wait for them)
+      - name: Test (native)
+        continue-on-error: true
+        run: cargo test --workspace --no-fail-fast
 
   # the only job with write access: no checkout of code to build, no cache action, just the files the build made
   attach:
