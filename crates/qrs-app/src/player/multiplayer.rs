@@ -54,7 +54,7 @@ pub(super) struct SecondPlayer {
 /// A window both players share, as last drawn.
 pub(super) struct Split {
     /// Each player's half (nothing while they have a window each).
-    halves: [Rect; 2],
+    pub(super) halves: [Rect; 2],
     /// The song's parts are open under Player 1's part key.
     part_open: bool,
     part_key: Rect,
@@ -1838,6 +1838,104 @@ mod tests {
                             assert!(half.contains_rect(card), "{at}: {card:?} out of {half:?}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_panels_over_a_shared_highway_stay_put_while_the_hand_moves() {
+        use crate::player::dock::{PILL_H, Page, set_open};
+        let mut arr = crate::player::scenarios::part();
+        arr.anchors = (0..2)
+            .map(|i| qrs_formats::model::Anchor {
+                start: i as f64 * 15.0,
+                end: (i + 1) as f64 * 15.0,
+                fret: [1, 12][i],
+                width: 4,
+            })
+            .collect();
+        arr.phrases = arr.anchors.iter().map(|a| a.start).collect();
+        for size in MAIN {
+            for layout in [Layout::Stacked, Layout::SideBySide] {
+                for open in [&[][..], &["score"], &["score", "shapes"]] {
+                    let at = format!("{size:?} {layout:?} {open:?}");
+                    let mut h = H::with_part(|_| {}, arr.clone());
+                    qrs_ui::text::install(&h.st.ctx.clone());
+                    layout.save(&mut h.st);
+                    for page in [Page::Highway, Page::Second] {
+                        for id in ["score", "shapes", "sound"] {
+                            set_open(&mut h.st.config, page, id, open.contains(&id));
+                        }
+                    }
+                    h.p.join_second(&mut h.st);
+                    h.p.second.as_mut().unwrap().chart = Chart::new(arr.clone(), 60.0, &h.p.nota);
+                    h.p.hw_on = true;
+                    h.p.second.as_mut().unwrap().hw_on = true;
+                    h.p.tab_full = true;
+                    let docks = |h: &H| {
+                        let second = h.p.second.as_ref().unwrap();
+                        [h.p.dock_hw.cards.clone(), second.chrome.dock.cards.clone()]
+                    };
+                    let mut seen: Option<(Vec<Rect>, _)> = None;
+                    let mut moved = false;
+                    for now in [0.0, 4.0, 8.0, 12.0, 16.0, 20.0] {
+                        h.p.seek(now);
+                        main_frames(&mut h, size, vec![vec![]; 4]);
+                        let lanes = h.p.highway.lanes.clone();
+                        let cards = docks(&h);
+                        let (was, first) = seen.get_or_insert_with(|| (lanes.clone(), cards.clone()));
+                        moved |= *was != lanes;
+                        assert_eq!(*first, cards, "{at} at {now}");
+                        assert!(!h.p.dock_hw.faded(), "{at}");
+                    }
+                    assert!(moved, "{at}: the camera never moved");
+                    // both players' pills in a row alike: Shapes, then the score in the corner
+                    let [one, two] = docks(&h);
+                    let find = |cards: &[(&str, Rect, bool)], id| cards.iter().find(|c| c.0 == id).unwrap().1;
+                    if open.is_empty() {
+                        let [halves_one, halves_two] = h.p.split.halves;
+                        for (cards, half) in [(&one, halves_one), (&two, halves_two)] {
+                            let (score, shapes) = (find(cards, "score"), find(cards, "shapes"));
+                            let down = [
+                                score.top() - half.top(),
+                                find(&one, "score").top() - halves_one.top(),
+                            ];
+                            assert!((down[0] - down[1]).abs() < 0.01, "{at}: {down:?}");
+                            assert!(
+                                score.height() == px(PILL_H) && shapes.right() < score.left() + 1.0,
+                                "{at}"
+                            );
+                        }
+                        assert_eq!(find(&one, "score").top(), find(&one, "shapes").top(), "{at}");
+                        assert_eq!(find(&one, "shapes").width(), find(&two, "shapes").width(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_opened_on_player_ones_half_shows_whatever_was_open() {
+        for size in MAIN {
+            for layout in [Layout::Stacked, Layout::SideBySide] {
+                for hw_on in [true, false] {
+                    let mut h = H::new();
+                    qrs_ui::text::install(&h.st.ctx.clone());
+                    layout.save(&mut h.st);
+                    let page = [dock::Page::Tab, dock::Page::Highway][usize::from(hw_on)];
+                    dock::set_open(&mut h.st.config, page, "shapes", true);
+                    dock::set_open(&mut h.st.config, page, "score", false);
+                    h.p.join_second(&mut h.st);
+                    h.p.hw_on = hw_on;
+                    h.p.tab_full = true;
+                    main_frames(&mut h, size, vec![vec![]; 10]);
+                    let at = format!("{size:?} {layout:?} highway={hw_on}");
+                    assert!(h.p.dock(page).card("shapes").unwrap().1, "{at}");
+                    let pill = h.p.dock(page).card("score").unwrap().0.center();
+                    main_frames(&mut h, size, drag(pill, pill));
+                    main_frames(&mut h, size, vec![vec![]; 10]);
+                    assert!(h.p.dock(page).card("score").unwrap().1, "{at}");
                 }
             }
         }

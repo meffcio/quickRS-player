@@ -157,7 +157,7 @@ impl SecondPlayer {
         let mut avoid: Vec<Rect> = if let Some(r) = audio {
             vec![Rect::from_center_size(r.center(), vec2(580.0, 252.0))]
         } else if self.hw_on {
-            self.highway.lanes.clone()
+            Vec::new() // (`still`)
         } else {
             let (cur, next) = self.tab.cur_rows;
             [cur, next].into_iter().filter(|r| r.is_positive()).collect()
@@ -171,16 +171,21 @@ impl SecondPlayer {
             &tab
         };
         let mut docked = std::mem::take(&mut self.chrome.dock);
+        let still = (self.hw_on && audio.is_none()).then(|| self.highway.reach.clone());
         // (they stay in reach, over the view: in a small window, and the only one open wherever it has no room, as a
         // click on its pill must open it)
         let open = |c: &&Card| dock::is_open(&st.config, Page::Second, c.id);
         let alone = audio.is_none() && cards.iter().filter(open).count() == 1;
-        if (alone || area.height() < px(SMALL_H))
-            && !docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards)
-        {
-            avoid.clear();
+        if let Some(reach) = &still {
+            docked.place_still(&ctx, &st.config, Page::Second, spots, reach, &cards);
+        } else {
+            if (alone || area.height() < px(SMALL_H))
+                && !docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards)
+            {
+                avoid.clear();
+            }
+            docked.place_or_fold(&ctx, &st.config, Page::Second, spots, &avoid, &cards);
         }
-        docked.place_or_fold(&ctx, &st.config, Page::Second, spots, &avoid, &cards);
         let pop = if self.chrome.size_open {
             sizepop::card_rect(self.chrome.size_key, sizepop::card_rows(self.hw_on), bounds)
         } else if self.chrome.part_open {
@@ -205,7 +210,11 @@ impl SecondPlayer {
         if let Some((id, open)) = painted.set {
             dock::set_open(&mut st.config, Page::Second, id, open);
             // no room for them all: the one just opened stays
-            if open && !docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards) {
+            let fits = match &still {
+                Some(reach) => docked.fits_still(&ctx, &st.config, Page::Second, spots, reach, &cards),
+                None => docked.fits(&ctx, &st.config, Page::Second, spots, &avoid, &cards),
+            };
+            if open && !fits {
                 for c in cards.iter().filter(|c| c.id != id) {
                     dock::set_open(&mut st.config, Page::Second, c.id, false);
                 }
@@ -339,7 +348,11 @@ impl SecondPlayer {
             longest: Vec::new(),
         };
         let mut cards = vec![
-            card(SCORE, "Score", vec2(px(SCORE_W), px(74.0)), score),
+            // (as Player 1's: the row stays put while the score grows)
+            Card {
+                longest: vec!["888,888  ·  100%".into()],
+                ..card(SCORE, "Score", vec2(px(SCORE_W), px(74.0)), score)
+            },
             card(SOUND, "Sound", vec2(px(SOUND_W), px(SOUND_H)), sound),
             Card {
                 longest: self.shapes.longest.clone(),

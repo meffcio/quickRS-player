@@ -338,6 +338,9 @@ pub struct Highway {
     pub tools_plate: Rect,
     /// The highway's lanes on screen last frame, as a staircase of rects (`View::lanes`, P54.33).
     pub lanes: Vec<Rect>,
+    /// Where the lanes can be in this view with the hand anywhere on the neck ([`HAND_ENDS`]): unlike `lanes` it stays
+    /// put while the camera moves, so what's laid out by it does too.
+    pub reach: Vec<Rect>,
     cache: Option<Cache>,
     /// When each scorer group was judged (for the burst / cross), cleared when its judgement goes (a seek back).
     judged: Vec<Option<(Judgement, f64)>>,
@@ -347,6 +350,9 @@ pub struct Highway {
     tex: Option<std::rc::Rc<skin::Tex>>,
     last_frame: Option<f64>,
 }
+
+/// The camera (as `RsCamera::at`) with the hand at the first fret and at the twelfth.
+const HAND_ENDS: [(f32, f32); 2] = [(3.0, 9.3), (12.7, 12.1)];
 
 /// The planned camera's options (the "Steady" camera).
 fn cam_opts() -> CamOpts {
@@ -381,6 +387,7 @@ impl Highway {
             layout_key: false,
             sky: 0.0,
             lanes: Vec::new(),
+            reach: Vec::new(),
             tools_plate: Rect::NOTHING,
             cache: None,
             judged: Vec::new(),
@@ -801,6 +808,12 @@ impl Highway {
         v.keep_numbers(cam, zoom);
         let sky = v.sky(cam, zoom);
         let lanes = v.lanes(cam, zoom, 10);
+        let reach = HAND_ENDS.iter().flat_map(|&cam| {
+            let mut v = view::View::new(well, cam, zoom, now, c_secs, n_str, invert);
+            v.keep_numbers(cam, zoom);
+            v.lanes(cam, zoom, 10)
+        });
+        let reach = reach.collect();
         scene::draw(
             &p,
             &v,
@@ -819,6 +832,7 @@ impl Highway {
         );
         self.sky = sky;
         self.lanes = lanes;
+        self.reach = reach;
         // the stage's lights and sky move paused too: 30 frames a second then (playing, the player asks for every
         // frame, D632)
         crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);

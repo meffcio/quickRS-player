@@ -662,6 +662,53 @@ impl Dock {
         self.place(ctx, cfg, page, spots, avoid, cards, Flow::Row);
     }
 
+    /// The dock over a highway two players share the song on: a row from the corner that stays where it is while the
+    /// camera moves. Open cards show as pills where they'd reach into `reach` (`Highway::reach`), but for one open
+    /// alone: a click on its pill must open it.
+    pub fn place_still(
+        &mut self,
+        ctx: &egui::Context,
+        cfg: &Config,
+        page: Page,
+        spots: &[(Rect, &[Corner])],
+        reach: &[Rect],
+        cards: &[Card],
+    ) {
+        let open = cards.iter().filter(|c| is_open(cfg, page, c.id)).count();
+        let row = open <= 1 || self.row_clears(ctx, cfg, page, spots, reach, cards);
+        self.forced_pills = !row && !self.fits(ctx, cfg, page, spots, reach, cards);
+        // (several open ones that a plain row has no room for can still stand around `reach`, the last tucked in)
+        let avoid = if row || self.forced_pills { &[] } else { reach };
+        self.place(ctx, cfg, page, spots, avoid, cards, Flow::Row);
+    }
+
+    /// Whether the cards, open and folded as they are kept, have a place clear of `reach` ([`Dock::place_still`]).
+    pub fn fits_still(
+        &self,
+        ctx: &egui::Context,
+        cfg: &Config,
+        page: Page,
+        spots: &[(Rect, &[Corner])],
+        reach: &[Rect],
+        cards: &[Card],
+    ) -> bool {
+        self.row_clears(ctx, cfg, page, spots, reach, cards) || self.fits(ctx, cfg, page, spots, reach, cards)
+    }
+
+    fn row_clears(
+        &self,
+        ctx: &egui::Context,
+        cfg: &Config,
+        page: Page,
+        spots: &[(Rect, &[Corner])],
+        reach: &[Rect],
+        cards: &[Card],
+    ) -> bool {
+        let sizes = self.sizes(ctx, cfg, page, cards, false);
+        let pl = place_in(spots, &[], &sizes, Flow::Row, self.corner);
+        pl.clear && pl.rects.iter().all(|c| reach.iter().all(|r| !near(*c, *r)))
+    }
+
     /// Whether the cards, open and folded as they are kept, have a clear place.
     pub fn fits(
         &self,
@@ -932,11 +979,14 @@ impl PlayerView {
     }
 
     /// A panel was just opened: when there's no room for it beside the other open ones they fold, as in Player 2's
-    /// window. (With no room for it alone either, they stay as they were.)
+    /// window. (With no room for it alone either, they stay as they were in a full view of their own.)
     fn make_room(&self, ctx: &egui::Context, st: &mut AppState, page: Page, id: &str, cards: &[Card]) {
         let fits = |cfg: &Config| {
             let dock = self.dock(page);
-            if page == Page::Highway {
+            if page == Page::Highway && self.split.halves[0].is_positive() {
+                let spots = hw_spots(self.dock_well());
+                dock.fits_still(ctx, cfg, page, &spots, &self.highway.reach, cards)
+            } else if page == Page::Highway {
                 dock.fits(
                     ctx,
                     cfg,
@@ -961,7 +1011,8 @@ impl PlayerView {
         for c in &others {
             set_open(&mut st.config, page, c, false);
         }
-        if !fits(&st.config) {
+        // (on their half of a shared window the only one open always shows: `place_half_dock`)
+        if !self.split.halves[0].is_positive() && !fits(&st.config) {
             for c in &others {
                 set_open(&mut st.config, page, c, true);
             }
@@ -1010,8 +1061,9 @@ impl PlayerView {
         );
     }
 
-    /// The dock on Player 1's half of a shared window: as Player 2's, open cards that fit nowhere as pills, and the
-    /// only one open over the view where it has no room (a click on its pill must open it).
+    /// The dock on Player 1's half of a shared window, as Player 2's: over the highway [`Dock::place_still`]; over the
+    /// tab open cards that fit nowhere as pills, and the only one open over the view where it has no room (a click on
+    /// its pill must open it).
     pub(super) fn place_half_dock(
         &mut self,
         ctx: &egui::Context,
@@ -1021,20 +1073,19 @@ impl PlayerView {
     ) {
         let cards = self.dock_cards(panels);
         let well = self.dock_well();
-        let (hw, tab);
-        let (spots, mut avoid): (&[(Rect, &[Corner])], _) = if page == Page::Highway {
-            hw = hw_spots(well);
-            (&hw, self.highway.lanes.clone())
-        } else {
-            tab = tab_spots(well, self.tab.plate);
-            (&tab, self.rows_read())
-        };
+        if page == Page::Highway {
+            let (dock, reach) = (&mut self.dock_hw, &self.highway.reach);
+            dock.place_still(ctx, &st.config, page, &hw_spots(well), reach, &cards);
+            return;
+        }
+        let spots = tab_spots(well, self.tab.plate);
+        let mut avoid = self.rows_read();
         let alone = cards.iter().filter(|c| is_open(&st.config, page, c.id)).count() == 1;
-        let dock = self.dock_mut(page);
-        if alone && !dock.fits(ctx, &st.config, page, spots, &avoid, &cards) {
+        let dock = &mut self.dock_tab;
+        if alone && !dock.fits(ctx, &st.config, page, &spots, &avoid, &cards) {
             avoid.clear();
         }
-        dock.place_or_fold(ctx, &st.config, page, spots, &avoid, &cards);
+        dock.place_or_fold(ctx, &st.config, page, &spots, &avoid, &cards);
     }
 
     fn dock_mut(&mut self, page: Page) -> &mut Dock {
