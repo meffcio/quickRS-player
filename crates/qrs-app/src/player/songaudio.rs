@@ -79,6 +79,16 @@ impl Mixer {
         self.pitch as f32 + a4_semis(self.a4)
     }
 
+    /// How far off A440 the song sounds (cents) in a part whose chart says `chart`: that, or on it once its A is set
+    /// (the chart's whole octaves stay: a bass part charted an octave off is so at any A).
+    pub fn cents(&self, chart: f64) -> f64 {
+        if self.a4 == A4 {
+            chart
+        } else {
+            (chart / 1200.0).round() * 1200.0
+        }
+    }
+
     /// The stems and the saved settings of a song being opened.
     pub fn new(stems: Option<Arc<StemSet>>, saved: &SongAudio) -> Mixer {
         let mut m = Mixer {
@@ -202,15 +212,9 @@ impl PlayerView {
         s
     }
 
-    /// How far off A440 the song sounds (cents): as its chart says, or on it once its A is set (the chart's whole
-    /// octaves stay: a bass part charted an octave off is so at any A).
+    /// How far off A440 the song sounds (cents) by its chart ([`Mixer::cents`]).
     pub(super) fn song_cents(&self) -> f64 {
-        let c = self.chart.arr.cent_offset;
-        if self.mixer.a4 == A4 {
-            c
-        } else {
-            (c / 1200.0).round() * 1200.0
-        }
+        self.mixer.cents(self.chart.arr.cent_offset)
     }
 
     /// Save the song's own settings: its pitch and mix, and its chart sync (`offset`), all kept together.

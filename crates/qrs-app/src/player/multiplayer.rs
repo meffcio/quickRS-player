@@ -109,6 +109,7 @@ impl PlayerView {
         };
         scorer.set_instrument(instrument);
         scorer.transpose(self.mixer.pitch);
+        scorer.set_cent_offset(self.mixer.cents(chart.arr.cent_offset));
         scorer.reset_from(self.now());
         Self::link_groups(&mut chart, &scorer);
         let h = &self.highway;
@@ -341,6 +342,8 @@ impl PlayerView {
         let second = self.second.as_mut().unwrap();
         second.rig.follow(at);
         second.scorer.transpose(self.mixer.pitch);
+        let cents = self.mixer.cents(second.chart.arr.cent_offset);
+        second.scorer.set_cent_offset(cents);
         let Some(engine) = engine else { return };
         if second.rig.update(st, &engine, second.chart.arr.is_bass) {
             // Old pluck indices refer to another ring. Don't count notes before joining.
@@ -1948,6 +1951,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn player_two_is_judged_at_concert_pitch_in_a_song_moved_to_it() {
+        let mut off = crate::player::scenarios::part();
+        off.cent_offset = -60.0;
+        let mut h = H::with_part(|_| {}, off);
+        let cents = |h: &H| h.p.second.as_ref().unwrap().scorer.cent_offset();
+        h.p.join_second(&mut h.st);
+        h.settle();
+        let chart = h.p.second.as_ref().unwrap().chart.arr.cent_offset;
+        assert_eq!(cents(&h), chart);
+        h.p.second.as_mut().unwrap().chart = Chart::new(h.p.chart.arr.clone(), 60.0, &h.p.nota);
+        for (act, is) in [("a4:425", 0.0), ("a4:440", -60.0), ("a4:425", 0.0)] {
+            h.act(act);
+            h.settle();
+            assert_eq!(cents(&h), is, "{act}");
+            assert_eq!(h.p.scorer.cent_offset(), is, "{act}");
+        }
+        // and when they take a part once it's moved
+        let part = h.p.second.as_ref().unwrap().part;
+        assert_eq!(h.p.second_part(&h.st, part).unwrap().scorer.cent_offset(), 0.0);
     }
 
     #[test]

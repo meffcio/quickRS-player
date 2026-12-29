@@ -1716,6 +1716,11 @@ impl Scorer {
         (self.song_octave, self.song_cents) = song_offset(cents);
     }
 
+    /// How far off A440 the song is taken to sound (cents).
+    pub fn cent_offset(&self) -> f64 {
+        self.song_octave as f64 * 100.0 + self.song_cents
+    }
+
     pub fn shift(&self) -> i32 {
         self.shift
     }
