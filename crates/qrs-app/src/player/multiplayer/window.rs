@@ -26,6 +26,8 @@ const SOUND_H: f32 = 112.0;
 
 /// Lyrics with less room than this beside the panels go under them.
 const WORDS_W: f32 = 240.0;
+/// The line being sung and the next one, a row each at their largest, with the room round them.
+const WORDS_H: f32 = 66.0;
 
 /// The Audio panel's height, with the room it keeps from the window's edge.
 const AUDIO_H: f32 = 256.0;
@@ -85,6 +87,8 @@ pub(super) struct Shared<'a> {
     pub(super) words: Words<'a>,
     /// The room their cards may take, the whole of what the two players share. None: this window is theirs alone.
     pub(super) split: Option<Rect>,
+    /// What the words of both halves of a shared window keep clear of.
+    pub(super) clear: Clear,
 }
 
 /// What was clicked that the window or the player must do.
@@ -193,7 +197,12 @@ impl SecondPlayer {
         } else {
             Rect::NOTHING
         };
-        let room = words_room(area, self.highway.sky, &docked);
+        let room = if on.split.is_some() {
+            let clear = on.clear.and(area, &self.highway, &docked);
+            clear.words_room(area, self.highway.sky, &docked)
+        } else {
+            words_room(area, self.highway.sky, &docked)
+        };
         let room = keep_left_of(room, pop.is_positive().then_some(pop));
         self.words_over(ui, on.words, area, room, on.now);
         let mut owner = |id: &'static str, ui: &Ui, r: Rect| match id {
@@ -353,7 +362,6 @@ impl SecondPlayer {
                 longest: vec!["888,888  ·  100%".into()],
                 ..card(SCORE, "Score", vec2(px(SCORE_W), px(74.0)), score)
             },
-            card(SOUND, "Sound", vec2(px(SOUND_W), px(SOUND_H)), sound),
             Card {
                 longest: self.shapes.longest.clone(),
                 ..card(
@@ -364,10 +372,6 @@ impl SecondPlayer {
                 )
             },
         ];
-        // (the Audio panel over a shared window has the volumes at its top)
-        if on.split.is_some() && self.rig.panel {
-            cards.retain(|c| c.id != SOUND);
-        }
         // (in a shared window the parts hang from the toolbar)
         if on.split.is_none() {
             cards.push(card(
@@ -376,6 +380,11 @@ impl SecondPlayer {
                 dock::part_size(on.parts.len()),
                 self.label.clone(),
             ));
+        }
+        // (last, at the row's far end: the ones before it stand where Player 1's do. The Audio panel over a shared
+        // window has the volumes at its top)
+        if on.split.is_none() || !self.rig.panel {
+            cards.push(card(SOUND, "Sound", vec2(px(SOUND_W), px(SOUND_H)), sound));
         }
         cards
     }
@@ -556,6 +565,56 @@ pub(super) fn view_room(area: Rect, hw_on: bool) -> Rect {
         area
     } else {
         Rect::from_min_max(area.min, pos2(area.right() - 34.0, area.bottom()))
+    }
+}
+
+/// What the words over the highways of a shared window keep clear of in either half, so both players have them in the
+/// same place, and there while the cameras move: the folded panels and the far ends, measured from a half's edges.
+#[derive(Clone, Copy)]
+pub(super) struct Clear {
+    /// From a half's top down to the folded panels' foot.
+    down: f32,
+    /// From its right edge in to their left end.
+    side: f32,
+    /// From its top down to the highest the highway comes with the hand anywhere on the neck.
+    sky: f32,
+}
+
+impl Clear {
+    pub(super) const NONE: Clear = Clear {
+        down: 0.0,
+        side: 0.0,
+        sky: f32::INFINITY,
+    };
+
+    /// This and what one player's highway and panels in `half` take.
+    pub(super) fn and(mut self, half: Rect, highway: &highway::Highway, docked: &Dock) -> Clear {
+        for (_, r, _) in docked.cards.iter().filter(|c| !c.2) {
+            self.down = self.down.max(r.bottom() - half.top());
+            self.side = self.side.max(half.right() - r.left());
+        }
+        let tops = highway.reach.iter().map(|r| r.top() - half.top());
+        self.sky = tops.fold(self.sky, f32::min);
+        self
+    }
+
+    /// Where the words go in `half`: under the panels, on the whole width, where the line sung and the next one have
+    /// the height; else beside them. A player's own open panels move only their own words.
+    pub(super) fn words_room(self, half: Rect, sky: f32, docked: &Dock) -> Rect {
+        let open = || docked.cards.iter().filter(|c| c.2).map(|c| c.1);
+        let whole = hw_lyric_room(half, sky, std::iter::empty());
+        let top = open()
+            .map(|r| r.bottom())
+            .fold(whole.top().max(half.top() + self.down), f32::max);
+        if half.top() + self.sky.min(sky - half.top()) - px(10.0) - top >= px(WORDS_H) {
+            return Rect::from_min_max(pos2(whole.left(), top), whole.max);
+        }
+        let beside = hw_lyric_room(half, sky, open());
+        let right = beside.right().min(half.right() - self.side - px(16.0));
+        if right - beside.left() >= px(WORDS_W) {
+            return Rect::from_min_max(beside.min, pos2(right, beside.bottom()));
+        }
+        words_room(half, sky, docked)
     }
 }
 

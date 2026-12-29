@@ -262,6 +262,7 @@ impl PlayerView {
             loop_ab: None,
             words,
             split: None,
+            clear: window::Clear::NONE,
         };
         second.surface(ui, st, area, &on);
         true
@@ -524,6 +525,7 @@ impl PlayerView {
                         starts: &self.lyric_starts,
                     },
                     split: None,
+                    clear: window::Clear::NONE,
                 };
                 let asked = second.surface(ui, st, area, &on);
                 part = asked.part.unwrap_or(part);
@@ -646,6 +648,25 @@ impl PlayerView {
         }
     }
 
+    /// What the words keep clear of in either half: what both players have over their highways (Player 2's as last
+    /// drawn). A tab has its words under its notes.
+    fn words_clear(&self) -> window::Clear {
+        let mut clear = self.first_clear();
+        if let Some(second) = self.second.as_ref().filter(|s| s.hw_on) {
+            clear = clear.and(self.split.halves[1], &second.highway, &second.chrome.dock);
+        }
+        clear
+    }
+
+    /// Player 1's own part of [`PlayerView::words_clear`].
+    fn first_clear(&self) -> window::Clear {
+        if self.hw_on {
+            window::Clear::NONE.and(self.split.halves[0], &self.highway, &self.dock_hw)
+        } else {
+            window::Clear::NONE
+        }
+    }
+
     /// What's over Player 1's half: the streak and the words, the toolbar and, in full view, the panels a full view
     /// has. (Outside it the column beside the halves shows the score and the shapes, as when they play alone.)
     fn over_first_half(&mut self, ui: &mut Ui, st: &mut AppState, now: f64) {
@@ -678,7 +699,9 @@ impl PlayerView {
                 lines: &self.lyrics,
                 starts: &self.lyric_starts,
             };
-            let room = window::words_room(area, self.highway.sky, &self.dock_hw);
+            let room = self
+                .words_clear()
+                .words_room(area, self.highway.sky, &self.dock_hw);
             let card = self.size_pop_rect;
             let room = tiles::keep_left_of(room, card.is_positive().then_some(card));
             words.over_highway(ui, self.highway.sky_ground(), area, room, now);
@@ -727,6 +750,7 @@ impl PlayerView {
         }
         self.over_stage(|s| s.over_first_half(ui, st, now));
 
+        let clear = self.first_clear();
         let Some(second) = self.second.as_mut() else {
             return;
         };
@@ -744,6 +768,7 @@ impl PlayerView {
                 starts: &self.lyric_starts,
             },
             split: Some(well),
+            clear,
         };
         let asked = second.surface(ui, st, two, &on);
         let next = asked.part.unwrap_or(second.part);
@@ -1424,6 +1449,7 @@ mod tests {
                         starts: &h.p.lyric_starts,
                     },
                     split: None,
+                    clear: window::Clear::NONE,
                 };
                 let asked = second.surface(ui, &mut h.st, area, &on);
                 all.part = asked.part.or(all.part);
@@ -1909,6 +1935,77 @@ mod tests {
                         }
                         assert_eq!(find(&one, "score").top(), find(&one, "shapes").top(), "{at}");
                         assert_eq!(find(&one, "shapes").width(), find(&two, "shapes").width(), "{at}");
+                        // (each where the other player's is; Player 2's own Sound at the far end)
+                        for id in ["score", "shapes"] {
+                            let one = halves_one.right() - find(&one, id).right();
+                            let two = halves_two.right() - find(&two, id).right();
+                            assert!((one - two).abs() < 1.5, "{at} {id}: {one} {two}");
+                        }
+                        let (sound, shapes) = (find(&two, "sound"), find(&two, "shapes"));
+                        assert!(sound.right() < shapes.left() + 1.0, "{at}");
+                        assert_eq!(sound.top(), shapes.top(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_players_words_are_in_the_same_place_of_their_halves() {
+        use crate::player::dock::{Page, set_open};
+        let mut arr = crate::player::scenarios::part();
+        arr.anchors = (0..2)
+            .map(|i| qrs_formats::model::Anchor {
+                start: i as f64 * 15.0,
+                end: (i + 1) as f64 * 15.0,
+                fret: [1, 12][i],
+                width: 4,
+            })
+            .collect();
+        arr.phrases = arr.anchors.iter().map(|a| a.start).collect();
+        for size in MAIN {
+            for layout in [Layout::Stacked, Layout::SideBySide] {
+                for full in [true, false] {
+                    let mut h = H::with_part(|_| {}, arr.clone());
+                    qrs_ui::text::install(&h.st.ctx.clone());
+                    layout.save(&mut h.st);
+                    for page in [Page::Highway, Page::Second] {
+                        for id in ["score", "shapes", "sound"] {
+                            set_open(&mut h.st.config, page, id, false);
+                        }
+                    }
+                    h.p.join_second(&mut h.st);
+                    h.p.second.as_mut().unwrap().chart = Chart::new(arr.clone(), 60.0, &h.p.nota);
+                    h.p.hw_on = true;
+                    h.p.second.as_mut().unwrap().hw_on = true;
+                    h.p.tab_full = full;
+                    // (left, top, right, from each half's corner)
+                    let mut seen: Option<[f32; 3]> = None;
+                    for now in [0.0, 4.0, 12.0, 16.0, 20.0] {
+                        h.p.seek(now);
+                        main_frames(&mut h, size, vec![vec![]; 4]);
+                        let (p, clear) = (&h.p, h.p.words_clear());
+                        let second = p.second.as_ref().unwrap();
+                        for (half, highway, dock) in [
+                            (p.split.halves[0], &p.highway, &p.dock_hw),
+                            (p.split.halves[1], &second.highway, &second.chrome.dock),
+                        ] {
+                            let at = format!("{size:?} {layout:?} full={full} at {now}");
+                            let room = clear.words_room(half, highway.sky, dock);
+                            assert!(room.width() >= px(160.0), "{at}: {room:?}");
+                            for (id, r, _) in &dock.cards {
+                                assert!(!r.shrink(1.0).intersects(room), "{at}: {id} {r:?} on {room:?}");
+                            }
+                            let from = room.translate(-half.min.to_vec2());
+                            let place = [from.left(), from.top(), from.right()];
+                            let first = *seen.get_or_insert(place);
+                            let near = first.iter().zip(place).all(|(a, b)| (a - b).abs() < 1.5);
+                            assert!(near, "{at}: {first:?} {place:?}");
+                            if layout == Layout::SideBySide {
+                                // (under the panels, on the half's whole width)
+                                assert!(room.width() > half.width() - px(40.0), "{at}: {room:?}");
+                            }
+                        }
                     }
                 }
             }
