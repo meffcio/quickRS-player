@@ -124,6 +124,15 @@ pub struct Hud {
     pub heat: f32,
 }
 
+/// In a key with an icon and a word: the margins at its ends, and from the icon's left to the word.
+const ICON_WORD: (f32, f32) = (12.0, 21.0);
+
+/// Such a key's width.
+pub(super) fn icon_word_w(ctx: &egui::Context, word: &str) -> f32 {
+    let w = text::width(ctx, word, Style::new(13.0, 700, t().text)).ceil();
+    snap(w + px(2.0 * ICON_WORD.0 + ICON_WORD.1))
+}
+
 /// What the player should do after a frame of the highway: actions, and a tooltip to show.
 #[derive(Default)]
 pub struct HwOut {
@@ -132,24 +141,38 @@ pub struct HwOut {
 }
 
 impl HwOut {
-    /// The view (both halves of a duet) over the whole window, the page round it put away.
-    pub(super) fn full_view_key(&mut self, ui: &Ui, r: Rect, full: bool, tip_at: Pos2) {
+    /// The view (both halves of a duet) over the whole window, the page round it put away. `word`: said beside the
+    /// icon, on a key wide enough for it.
+    pub(super) fn full_view_key(&mut self, ui: &Ui, r: Rect, full: bool, word: Option<&str>, tip_at: Pos2) {
         let icon = if full { Icon::Shrink } else { Icon::Expand };
         let tip = if full {
             Tip::new("Leave full view").keys("F / Esc")
         } else {
             Tip::new("Full view: fills the window").keys("F")
         };
-        self.square_key(ui, r, ("hw-tool", "tab_full"), (icon, false), (tip, tip_at));
+        self.square_key(ui, r, ("hw-tool", "tab_full"), (icon, false, word), (tip, tip_at));
     }
 
     /// The window over the whole monitor: the window it's drawn in, Player 1's or Player 2's. `bar`: whose toolbar
     /// it's on (both windows are drawn in one frame, so their keys can't share an id).
-    pub(super) fn full_screen_key(&mut self, ui: &Ui, r: Rect, bar: &'static str, tip_at: Pos2) {
+    pub(super) fn full_screen_key(
+        &mut self,
+        ui: &Ui,
+        r: Rect,
+        bar: &'static str,
+        word: Option<&str>,
+        tip_at: Pos2,
+    ) {
         let full = ui.ctx().input(|i| i.viewport().fullscreen == Some(true));
         let label = if full { "Leave full screen" } else { "Full screen" };
         let tip = Tip::new(label).keys("F11");
-        self.square_key(ui, r, (bar, "window_full"), (Icon::Screen, full), (tip, tip_at));
+        self.square_key(
+            ui,
+            r,
+            (bar, "window_full"),
+            (Icon::Screen, full, word),
+            (tip, tip_at),
+        );
     }
 
     /// An icon's key, lit while what it does is on. Its id's second half is what a click does.
@@ -158,7 +181,7 @@ impl HwOut {
         ui: &Ui,
         r: Rect,
         id: (&'static str, &'static str),
-        (icon, lit): (Icon, bool),
+        (icon, lit, word): (Icon, bool, Option<&str>),
         (tip, tip_at): (Tip, Pos2),
     ) {
         let resp = interact(ui, r, id, Sense::click());
@@ -174,7 +197,14 @@ impl HwOut {
             (_, true) => t().text,
             _ => t().caption,
         };
-        icons::icon(p, icon, mid(r), 13.0, ink);
+        if let Some(word) = word {
+            let x = r.min.x + px(ICON_WORD.0);
+            icons::icon(p, icon, ipos(x + px(6.5), mid_y(r)), 13.0, ink);
+            let at = ipos(x + px(ICON_WORD.1), mid_y(r));
+            txt(p, word, at, 13.0, ink, 700, Align2::LEFT_CENTER, None);
+        } else {
+            icons::icon(p, icon, mid(r), 13.0, ink);
+        }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             self.tip = Some((tip, tip_at, Align2::RIGHT_TOP));
@@ -308,6 +338,9 @@ pub struct Highway {
     pub tools_plate: Rect,
     /// The highway's lanes on screen last frame, as a staircase of rects (`View::lanes`, P54.33).
     pub lanes: Vec<Rect>,
+    /// Where the lanes can be in this view with the hand anywhere on the neck ([`HAND_ENDS`]): unlike `lanes` it stays
+    /// put while the camera moves, so what's laid out by it does too.
+    pub reach: Vec<Rect>,
     cache: Option<Cache>,
     /// When each scorer group was judged (for the burst / cross), cleared when its judgement goes (a seek back).
     judged: Vec<Option<(Judgement, f64)>>,
@@ -317,6 +350,9 @@ pub struct Highway {
     tex: Option<std::rc::Rc<skin::Tex>>,
     last_frame: Option<f64>,
 }
+
+/// The camera (as `RsCamera::at`) with the hand at the first fret and at the twelfth.
+const HAND_ENDS: [(f32, f32); 2] = [(3.0, 9.3), (12.7, 12.1)];
 
 /// The planned camera's options (the "Steady" camera).
 fn cam_opts() -> CamOpts {
@@ -351,6 +387,7 @@ impl Highway {
             layout_key: false,
             sky: 0.0,
             lanes: Vec::new(),
+            reach: Vec::new(),
             tools_plate: Rect::NOTHING,
             cache: None,
             judged: Vec::new(),
@@ -771,6 +808,12 @@ impl Highway {
         v.keep_numbers(cam, zoom);
         let sky = v.sky(cam, zoom);
         let lanes = v.lanes(cam, zoom, 10);
+        let reach = HAND_ENDS.iter().flat_map(|&cam| {
+            let mut v = view::View::new(well, cam, zoom, now, c_secs, n_str, invert);
+            v.keep_numbers(cam, zoom);
+            v.lanes(cam, zoom, 10)
+        });
+        let reach = reach.collect();
         scene::draw(
             &p,
             &v,
@@ -789,6 +832,7 @@ impl Highway {
         );
         self.sky = sky;
         self.lanes = lanes;
+        self.reach = reach;
         // the stage's lights and sky move paused too: 30 frames a second then (playing, the player asks for every
         // frame, D632)
         crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);
@@ -990,9 +1034,9 @@ impl Highway {
             x = r.max.x + gap;
         }
         let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
-        out.full_view_key(&tu, r, self.full, tip_at(r));
+        out.full_view_key(&tu, r, self.full, None, tip_at(r));
         let r = r.translate(vec2(key + gap, 0.0));
-        out.full_screen_key(&tu, r, "hw-tool", tip_at(r));
+        out.full_screen_key(&tu, r, "hw-tool", None, tip_at(r));
         out
     }
 }

@@ -423,6 +423,42 @@ enum Target {
     Note(usize, bool),
 }
 
+impl super::Chart {
+    /// A shape's name as the chord tile shows it (D424: the shape under a capo).
+    pub(super) fn shape_name(&self, sh: &HandShape) -> String {
+        let held: Vec<(usize, i32)> = sh
+            .frets
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f >= 0)
+            .map(|(s, &f)| (s, f))
+            .collect();
+        super::chord_label(&sh.name, &held, &self.opens, self.arr.capo)
+    }
+
+    /// What a shape sounds as when it's named as the shape (frets from the capo): "F#m7"; None otherwise.
+    pub(super) fn shape_sounding(&self, sh: &HandShape) -> Option<String> {
+        let capo = self.arr.capo;
+        if !super::from_capo() || capo <= 0 {
+            return None;
+        }
+        let midis: Vec<i32> = sh
+            .frets
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f >= 0)
+            .filter_map(|(s, &f)| {
+                self.opens
+                    .get(s)
+                    .map(|o| o + qrs_formats::model::sounding_fret(capo, f))
+            })
+            .collect();
+        let flats = qrs_formats::model::prefers_flats(&self.opens);
+        let n = qrs_analysis::chordname::shown_name(&sh.name, &midis, flats);
+        (!n.is_empty() && n != self.shape_name(sh)).then_some(n)
+    }
+}
+
 impl PlayerView {
     fn play_target(&self, now: f64) -> Option<Target> {
         let c = &self.chart;
@@ -458,37 +494,12 @@ impl PlayerView {
     /// A hand shape's name as the chord tile shows it (P54.9): the chart's, or when it has none or names a root
     /// the shape doesn't play, the chord its notes make (in flats for a flat tuning); "" for no chord.
     pub(super) fn shape_name(&self, sh: &HandShape) -> String {
-        let held: Vec<(usize, i32)> = sh
-            .frets
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| **f >= 0)
-            .map(|(s, &f)| (s, f))
-            .collect();
-        super::chord_label(&sh.name, &held, &self.chart.opens, self.chart.arr.capo)
+        self.chart.shape_name(sh)
     }
 
     /// What a shape sounds as when it's named as the shape (frets from the capo): "F#m7"; None otherwise.
     pub(super) fn shape_sounding(&self, sh: &HandShape) -> Option<String> {
-        let capo = self.chart.arr.capo;
-        if !super::from_capo() || capo <= 0 {
-            return None;
-        }
-        let midis: Vec<i32> = sh
-            .frets
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| **f >= 0)
-            .filter_map(|(s, &f)| {
-                self.chart
-                    .opens
-                    .get(s)
-                    .map(|o| o + qrs_formats::model::sounding_fret(capo, f))
-            })
-            .collect();
-        let flats = qrs_formats::model::prefers_flats(&self.chart.opens);
-        let n = qrs_analysis::chordname::shown_name(&sh.name, &midis, flats);
-        (!n.is_empty() && n != self.shape_name(sh)).then_some(n)
+        self.chart.shape_sounding(sh)
     }
 
     /// A note's name with its octave as the song spells it ("Db3" in a flat tuning, P54.9).

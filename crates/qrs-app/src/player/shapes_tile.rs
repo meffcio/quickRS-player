@@ -83,8 +83,15 @@ pub enum Source {
 
 impl Source {
     /// The one shown: the saved choice, but quickRS's when the part has no RS shapes.
-    pub fn pick(cfg: &qrs_library::Config, has_rs: bool) -> Source {
-        if has_rs && cfg.str(SOURCE, "rs") != "quickrs" {
+    /// `second`: Player 2's choice, which is Player 1's until they make their own.
+    fn pick(cfg: &qrs_library::Config, second: bool, has_rs: bool) -> Source {
+        let first = cfg.str(SOURCE, "rs");
+        let choice = if second {
+            cfg.str(crate::duet::SHAPES_KEY, &first)
+        } else {
+            first
+        };
+        if has_rs && choice != "quickrs" {
             Source::Rs
         } else {
             Source::Ours
@@ -459,15 +466,26 @@ fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool, fingers: b
     }
 }
 
+/// One player's shapes: what the tile and the panels draw.
+pub(super) struct Shapes<'a> {
+    pub(super) chart: &'a super::Chart,
+    pub(super) tile: &'a mut ShapesTile,
+    /// By ear: they're hidden.
+    pub(super) ear: bool,
+    /// Player 2's.
+    pub(super) second: bool,
+}
+
+pub(super) type ShownTip = (Tip, Pos2, Align2);
+
 impl PlayerView {
-    /// A hold's name as the chord tile would show it (D424: the shape under a capo), else "Position 5" / "Shape".
-    fn hold_name(&self, h: &Hold) -> String {
-        // (one string held is a note, not a chord: no chord name for it)
-        if h.is_position() || h.frets.iter().filter(|&&f| f >= 0).count() == 1 {
-            return format!("Position {}", super::shown_fret(self.chart.arr.capo, h.pos));
+    fn shapes_view(&mut self) -> Shapes<'_> {
+        Shapes {
+            chart: &self.chart,
+            tile: &mut self.shapes,
+            ear: self.ear,
+            second: false,
         }
-        let n = self.shape_name(&as_shape(h));
-        if n.is_empty() { "Shape".into() } else { n }
     }
 
     /// The Shapes tile (P54.30). Returns its bottom.
@@ -485,58 +503,92 @@ impl PlayerView {
         let compact = ui.clip_rect().height() < px(COMPACT_BELOW);
         let card = Rect::from_min_size(pos2(x, y), vec2(w, body_h(compact)));
         super::tiles::tile_card(ui.painter(), card, lifting);
-        self.draw_shapes_body(ui, st, card, now, compact, "shapes-src");
+        let tip = self
+            .shapes_view()
+            .draw_body(ui, st, card, now, compact, "shapes-src");
+        self.tip = tip.or(self.tip.take());
         card.max.y
     }
 
     /// Before the full screen's dock is laid out (P54.33): carries the old fold key over, works out the part's shapes
-    /// and the folded pill's words (the shape now, or "next Em7"; nothing in ear mode).
+    /// and the folded pill's words.
     pub(super) fn prepare_shapes_panel(&mut self, st: &mut AppState) {
         if migrate_panel_key(&mut st.config) {
             st.save_config();
         }
-        if self.ear {
-            self.shapes_pill.clear();
-            self.shapes.longest.clear();
-            self.shapes.longest_of = None;
-            return;
+        let now = self.now();
+        self.shapes_pill = self.shapes_view().prepare(&st.config, now);
+    }
+
+    /// The Shapes panel in the full screen's dock (P54.30, D495; P54.33): the tile's body at its compact size on a
+    /// tile card at the top of `r` (the dock draws the plate, folds it and opens it). Returns the height used.
+    pub(super) fn draw_shapes_panel(&mut self, ui: &Ui, st: &mut AppState, r: Rect) -> f32 {
+        let now = self.now();
+        let (h, tip) = self.shapes_view().draw_panel(ui, st, r, now, "shapes-src-panel");
+        self.tip = tip.or(self.tip.take());
+        h
+    }
+}
+
+impl Shapes<'_> {
+    /// A hold's name as the chord tile would show it (D424: the shape under a capo), else "Position 5" / "Shape".
+    fn hold_name(&self, h: &Hold) -> String {
+        // (one string held is a note, not a chord: no chord name for it)
+        if h.is_position() || h.frets.iter().filter(|&&f| f >= 0).count() == 1 {
+            return format!("Position {}", super::shown_fret(self.chart.arr.capo, h.pos));
         }
-        self.shapes.update(&self.chart);
-        let src = Source::pick(&st.config, !self.shapes.rs.is_empty());
-        let (holds, stp) = self.shapes.of(src);
-        let pill = match at(stp, self.now(), 1) {
+        let n = self.chart.shape_name(&as_shape(h));
+        if n.is_empty() { "Shape".into() } else { n }
+    }
+
+    /// The part's shapes worked out, and the folded pill's words: the shape now, or "next Em7"; nothing by ear.
+    pub(super) fn prepare(&mut self, cfg: &qrs_library::Config, now: f64) -> String {
+        if self.ear {
+            self.tile.longest.clear();
+            self.tile.longest_of = None;
+            return String::new();
+        }
+        self.tile.update(self.chart);
+        let src = Source::pick(cfg, self.second, !self.tile.rs.is_empty());
+        let (holds, stp) = self.tile.of(src);
+        let pill = match at(stp, now, 1) {
             (Some(i), _) => self.hold_name(&holds[stp[i].first]),
             (None, next) => next
                 .first()
                 .map(|&i| format!("next {}", self.hold_name(&holds[stp[i].first])))
                 .unwrap_or_default(),
         };
-        self.shapes_pill = pill;
         // (the pill's width: every name the part has, the few with the most letters measured, D1096)
         let of = Some((self.chart.id, src));
-        if self.shapes.longest_of != of {
+        if self.tile.longest_of != of {
             let mut names: Vec<String> = stp.iter().map(|s| self.hold_name(&holds[s.first])).collect();
             names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
             names.dedup();
             names.truncate(6);
-            self.shapes.longest = names.iter().map(|n| format!("next {n}")).collect();
-            self.shapes.longest_of = of;
+            self.tile.longest = names.iter().map(|n| format!("next {n}")).collect();
+            self.tile.longest_of = of;
         }
+        pill
     }
 
-    /// The Shapes panel in the full screen's dock (P54.30, D495; P54.33): the tile's body at its compact size on a
-    /// tile card at the top of `r` (the dock draws the plate, folds it and opens it). Returns the height used.
-    pub(super) fn draw_shapes_panel(&mut self, ui: &Ui, st: &mut AppState, r: Rect) -> f32 {
+    /// The panel in a dock (P54.30, D495; P54.33): the tile's body at its compact size on a tile card at the top of
+    /// `r` (the dock draws the plate, folds it and opens it). Returns the height used and a tip to show.
+    pub(super) fn draw_panel(
+        &mut self,
+        ui: &Ui,
+        st: &mut AppState,
+        r: Rect,
+        now: f64,
+        id: &'static str,
+    ) -> (f32, Option<ShownTip>) {
         let card = Rect::from_min_size(r.min, vec2(r.width(), body_h(true)));
         super::tiles::tile_card(ui.painter(), card, false);
-        let now = self.now();
-        self.draw_shapes_body(ui, st, card, now, true, "shapes-src-panel");
-        card.height()
+        (card.height(), self.draw_body(ui, st, card, now, true, id))
     }
 
     /// The tile's insides in `card` (the tile's card or the panel's plate): the header with RS | quickRS, the shape
     /// now as a large box, and the next ones (a line of names when `compact`).
-    fn draw_shapes_body(
+    pub(super) fn draw_body(
         &mut self,
         ui: &Ui,
         st: &mut AppState,
@@ -544,7 +596,13 @@ impl PlayerView {
         now: f64,
         compact: bool,
         id: &'static str,
-    ) {
+    ) -> Option<ShownTip> {
+        let mut tip = None;
+        let key = if self.second {
+            crate::duet::SHAPES_KEY
+        } else {
+            SOURCE
+        };
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
@@ -553,10 +611,10 @@ impl PlayerView {
         let (lx, tw) = (card.min.x + pad_x, card.width() - 2.0 * pad_x);
         let hy = card.min.y + pad_y + px(12.0);
         if !self.ear {
-            self.shapes.update(&self.chart);
+            self.tile.update(self.chart);
         }
-        let has_rs = !self.shapes.rs.is_empty();
-        let src = Source::pick(&st.config, has_rs);
+        let has_rs = !self.tile.rs.is_empty();
+        let src = Source::pick(&st.config, self.second, has_rs);
         // the switch: RS | quickRS, its thumb sliding (RS greyed when the part has none)
         let labels = ["RS", "quickRS"];
         let seg = Segmented {
@@ -590,7 +648,7 @@ impl PlayerView {
         if !has_rs && let Some(r0) = rects.first() {
             p.rect_filled(r0.expand(px(1.0)), px(8.0), th.base.gamma_multiply(0.6));
             if interact(ui, *r0, (id, "rs-tip"), Sense::hover()).hovered() {
-                self.tip = Some((
+                tip = Some((
                     Tip::new("No RS shapes in this part")
                         .note("Its chart has no hand shapes: quickRS works them out from the notes"),
                     pos2(r0.center().x, r0.min.y - px(6.0)),
@@ -600,11 +658,11 @@ impl PlayerView {
         }
         match hit {
             Some(0) if has_rs && src != Source::Rs => {
-                st.config.set(SOURCE, "rs");
+                st.config.set(key, "rs");
                 st.save_config();
             }
             Some(1) if src != Source::Ours => {
-                st.config.set(SOURCE, "quickrs");
+                st.config.set(key, "quickrs");
                 st.save_config();
             }
             _ => {}
@@ -635,12 +693,12 @@ impl PlayerView {
                 Align2::LEFT_CENTER,
                 tw,
             );
-            return;
+            return tip;
         }
         let capo = self.chart.arr.capo;
         let from_capo = super::from_capo();
         let n = self.chart.n_strings;
-        let (holds, stp) = self.shapes.of(src);
+        let (holds, stp) = self.tile.of(src);
         let (cur, next) = at(stp, now, UPCOMING + 1);
         // the big box: the shape now, else the next one coming
         let (big, upcoming): (Option<usize>, Vec<usize>) = match cur {
@@ -671,7 +729,7 @@ impl PlayerView {
                 Align2::LEFT_CENTER,
                 tw,
             );
-            return;
+            return tip;
         };
         let bs = &stp[bi];
         let bh = &holds[bs.first];
@@ -717,7 +775,7 @@ impl PlayerView {
         }
         // what it is: what it sounds under a capo, an arpeggio, a riff played round it, how many times
         let mut bits: Vec<String> = Vec::new();
-        if let Some(s) = self.shape_sounding(&as_shape(bh)) {
+        if let Some(s) = self.chart.shape_sounding(&as_shape(bh)) {
             bits.push(format!("sounds {s}"));
         }
         if bh.arpeggio {
@@ -807,7 +865,7 @@ impl PlayerView {
                 Align2::LEFT_CENTER,
                 tw,
             );
-            return;
+            return tip;
         }
         if compact {
             let line: Vec<String> = upcoming
@@ -837,7 +895,7 @@ impl PlayerView {
                 Align2::LEFT_CENTER,
                 card.max.x - pad_x - lr.max.x - px(10.0),
             );
-            return;
+            return tip;
         }
         let slot_w = tw / UPCOMING as f32;
         for (k, &i) in upcoming.iter().enumerate() {
@@ -876,6 +934,7 @@ impl PlayerView {
                 slot_w - px(6.0),
             );
         }
+        tip
     }
 }
 
@@ -1008,12 +1067,12 @@ mod tests {
     #[test]
     fn rs_or_quickrs_and_quickrs_when_the_part_has_no_rs_shapes() {
         let mut cfg = qrs_library::Config::default();
-        assert_eq!(Source::pick(&cfg, true), Source::Rs);
-        assert_eq!(Source::pick(&cfg, false), Source::Ours);
+        assert_eq!(Source::pick(&cfg, false, true), Source::Rs);
+        assert_eq!(Source::pick(&cfg, false, false), Source::Ours);
         cfg.set(SOURCE, "quickrs");
-        assert_eq!(Source::pick(&cfg, true), Source::Ours);
+        assert_eq!(Source::pick(&cfg, false, true), Source::Ours);
         cfg.set(SOURCE, "rs");
-        assert_eq!(Source::pick(&cfg, false), Source::Ours);
+        assert_eq!(Source::pick(&cfg, false, false), Source::Ours);
         // from a part: a chart with hand shapes gives RS's (as charted), one without gives none (quickRS still
         // works its own out from the notes)
         let mut a = Arrangement::new("Rhythm");

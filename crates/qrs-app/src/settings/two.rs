@@ -18,6 +18,12 @@ use crate::state::AppState;
 const PAD: f32 = 20.0;
 const GAP: f32 = 24.0;
 
+/// After a pan's value in its action: it was set finely (no pull to the middle), and the other player's mirrors it.
+const FINE: &str = " fine";
+pub(super) const MIRROR: &str = " mirror";
+pub(super) const PAN_TIP: &str = "Hold Ctrl as you drag for fine steps. Drag with the right button to mirror \
+     the other player's. Double-click to centre.";
+
 /// Player 2's tones, as the page names them: (`duet::tone_choice`'s name, label).
 fn tones(bass: bool, now: &'static str) -> Vec<(&'static str, &'static str)> {
     let mut v = vec![("song", "The song's"), ("mine", "Their rig")];
@@ -40,7 +46,8 @@ fn pan_words(pan: f32) -> String {
 impl SettingsView {
     /// The page's actions (keys, clicks, sliders).
     pub(super) fn two_act(&mut self, st: &mut AppState, verb: &str, arg: &str) {
-        let n: f32 = arg.parse().unwrap_or(0.0);
+        let mut words = arg.split(' ');
+        let n: f32 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0.0);
         match verb {
             "p2input" => {
                 let picked = arg
@@ -92,11 +99,40 @@ impl SettingsView {
                 } else {
                     duet::pan(&st.config, second) + n
                 };
-                // (the middle is easy to hit)
-                duet::set_pan(st, second, if to.abs() < 0.03 { 0.0 } else { to });
+                // (the middle is easy to hit, except finely: L1 and L2 are there to be had)
+                let to = if !arg.contains(FINE) && to.abs() < 0.03 {
+                    0.0
+                } else {
+                    to
+                };
+                duet::set_pan(st, second, to);
+                if arg.contains(MIRROR) {
+                    duet::mirror_pan(st, second);
+                }
             }
             _ => {}
         }
+    }
+
+    /// Where a pan's slider goes as it's dragged, as its action says it: to the pointer (`to`), or with Ctrl a fifth
+    /// of the way the pointer moves, from where it is (`u`). Let go of Ctrl and it follows the pointer's moves in
+    /// full, without a jump to it. With the right button the other player's mirrors it.
+    pub(super) fn pan_dragged(&mut self, ui: &Ui, x: f32, width: f32, to: f32, u: f32) -> String {
+        let (ctrl, right) = (crate::pan::fine(ui), crate::pan::mirrors(ui));
+        if ctrl && self.fine_pan.is_none() {
+            self.fine_pan = Some((x, u));
+        }
+        let mut v = to.to_string();
+        if let Some((last, at)) = &mut self.fine_pan {
+            let rate = if ctrl { crate::pan::FINE_RATE } else { 1.0 };
+            *at = (*at + rate * (x - *last) / width.max(1.0)).clamp(0.0, 1.0);
+            *last = x;
+            v = format!("{at}{FINE}");
+        }
+        if right {
+            v += MIRROR;
+        }
+        v
     }
 
     pub(super) fn draw_two(&mut self, ui: &Ui, st: &AppState, body: Rect) -> f32 {
@@ -296,7 +332,7 @@ impl SettingsView {
         let ctx = ui.ctx();
         let pad = px(PAD);
         let slider_h = line_h(ctx, 15.0) + px(42.0);
-        let cap_h = line_h(ctx, 13.0) + px(4.0);
+        let cap_h = 2.0 * line_h(ctx, 13.0) + px(4.0);
         let h = 2.0 * pad + Self::h_heading(ctx) + px(44.0 + 22.0 + 10.0) + slider_h + cap_h;
         let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), h));
         let p = ui.painter().clone();
@@ -338,15 +374,21 @@ impl SettingsView {
                 kind,
                 "",
             );
+            if self.slider == Some(kind) && crate::pan::mirrors(ui) {
+                let by = Rect::from_min_size(pos2(x, y), vec2(half, slider_h));
+                let pans = [false, true].map(|second| duet::pan(&st.config, second));
+                crate::pan::mirror_card(ctx, by, i == 1, pans);
+            }
         }
         caption_lines(
             &p,
-            "Start one in your songs: pick a song, then \u{201c}2 players\u{201d} in Pick a part.",
+            "Start one in your songs: pick a song, then \u{201c}2 players\u{201d} in Pick a part. Both \
+             sit there in the menus too; in a song played alone, Player 1 is in the middle.",
             x,
             y + slider_h + px(10.0),
             w,
             13.0,
-            1,
+            2,
         );
         card.max.y
     }
@@ -416,6 +458,104 @@ mod tests {
         );
         super::super::reset::reset(&mut st.config, "experimental");
         assert!(!duet::enabled(&st.config));
+    }
+
+    #[test]
+    fn a_pan_goes_finely_with_ctrl_and_mirrors_the_others_with_the_right_button() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(dir.path());
+        let mut v = SettingsView::new(duet::PAGE);
+        let ctx = st.ctx.clone();
+        let mut now = 0.0;
+        let mut frame = |st: &mut AppState, ctrl: bool, mut events: Vec<Event>| {
+            now += 0.05;
+            let modifiers = if ctrl { Modifiers::CTRL } else { Modifiers::NONE };
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let body = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 400.0));
+            let input = egui::RawInput {
+                screen_rect: Some(body),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                v.draw_duet(ui, st, body, 0.0);
+            })
+            .textures_delta
+            .clear();
+            for act in std::mem::take(&mut v.acts) {
+                v.act(st, None, &act);
+            }
+            let pan = |second| (100.0 * duet::pan(&st.config, second)).round() as i32;
+            (pan(false), pan(true))
+        };
+        frame(&mut st, false, vec![]);
+        frame(&mut st, false, vec![]);
+        let slider = |kind: &str| {
+            let id = egui::Id::new(("set-slider", kind));
+            let r = st.ctx.read_response(id).expect("a pan's slider").rect;
+            r.shrink2(vec2(px(8.0), px(12.0)))
+        };
+        let (one, two) = (slider("pan"), slider("p2pan"));
+        let at = |r: Rect, pan: f32| pos2(r.min.x + (pan + 1.0) / 2.0 * r.width(), r.center().y);
+        let to = |p| vec![Event::PointerMoved(p)];
+        let button = |pos, button, pressed| {
+            vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
+
+        // the left button: one player's, to the pointer
+        let p = at(one, -0.25);
+        frame(&mut st, false, to(p));
+        assert_eq!(frame(&mut st, false, button(p, left, true)), (-25, 0));
+        // Ctrl on the way: a fifth of the pointer's move, and no jump when it's let go
+        assert_eq!(frame(&mut st, true, vec![]), (-25, 0));
+        let p = at(one, 0.25);
+        assert_eq!(frame(&mut st, true, to(p)), (-15, 0));
+        assert_eq!(frame(&mut st, false, vec![]), (-15, 0));
+        // (finely it stops beside the middle, where else it's pulled there)
+        let p = at(one, 0.38);
+        assert_eq!(frame(&mut st, false, to(p)), (-2, 0));
+        assert_eq!(frame(&mut st, false, button(p, left, false)), (-2, 0));
+
+        // the right button: the other player's mirrors it, whichever is dragged
+        let p = at(two, 0.25);
+        for _ in 0..12 {
+            frame(&mut st, false, to(p));
+        }
+        assert_eq!(frame(&mut st, false, button(p, right, true)), (-25, 25));
+        let p = at(two, -0.6);
+        assert_eq!(frame(&mut st, false, to(p)), (60, -60));
+        assert_eq!(frame(&mut st, false, button(p, right, false)), (60, -60));
+
+        // both together, from where it is and not from the pointer
+        let p = at(one, 0.0);
+        for _ in 0..12 {
+            frame(&mut st, true, to(p));
+        }
+        assert_eq!(frame(&mut st, true, button(p, right, true)), (60, -60));
+        let p = at(one, 0.5);
+        assert_eq!(frame(&mut st, true, to(p)), (70, -70));
+        assert_eq!(frame(&mut st, true, button(p, right, false)), (70, -70));
+
+        // a double click centres one, with the right button both
+        for (which, both) in [(left, (0, -70)), (right, (0, 0))] {
+            let p = at(one, 0.4);
+            for _ in 0..12 {
+                frame(&mut st, false, to(p));
+            }
+            let mut end = (1, 1);
+            for pressed in [true, false, true, false] {
+                end = frame(&mut st, false, button(p, which, pressed));
+            }
+            assert_eq!(end, both);
+        }
     }
 
     #[test]

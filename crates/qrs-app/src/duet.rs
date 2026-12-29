@@ -32,6 +32,16 @@ pub fn pan(cfg: &Config, second: bool) -> f32 {
         .clamp(-1.0, 1.0) as f32
 }
 
+/// Player 1's place between the speakers now: their own wherever both can play, in the menus as in a duet, and the
+/// middle in a song they play alone. `song`: whether the open one is a duet (None: no song is open).
+pub fn first_pan(cfg: &Config, song: Option<bool>) -> f32 {
+    if song.unwrap_or_else(|| enabled(cfg)) {
+        pan(cfg, false)
+    } else {
+        0.0
+    }
+}
+
 pub fn pan_label(pan: f32) -> String {
     let n = (pan * 100.0).round() as i32;
     match n {
@@ -44,6 +54,11 @@ pub fn pan_label(pan: f32) -> String {
 pub fn set_pan(st: &mut crate::state::AppState, second: bool, value: f32) {
     let pan = (value.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
     st.config.set(if second { SECOND_PAN_KEY } else { PAN_KEY }, pan);
+}
+
+/// The other player's pan as far to the other side as this one's.
+pub fn mirror_pan(st: &mut crate::state::AppState, second: bool) {
+    set_pan(st, !second, 0.0 - pan(&st.config, second));
 }
 
 /// Player 2 altogether: off (as it is until chosen), their input stays closed, in songs and in the menus, and the
@@ -214,6 +229,8 @@ pub const VIEW_KEY: &str = "player2_highway";
 /// The song's words on Player 2's side: over their highway, under their tab.
 pub const LYRICS_KEY: &str = "player2_lyrics";
 pub const LAYOUT_KEY: &str = "player2_layout";
+/// Whose shapes their Shapes panel shows, RS's or quickRS's (unset: as Player 1's).
+pub const SHAPES_KEY: &str = "player2_shapes_source";
 
 /// Player 2's own highway and tab sizes. One that isn't set follows Player 1's.
 pub const HW_SPEED_KEY: &str = "player2_hw_speed";
@@ -435,6 +452,17 @@ impl Selection {
 mod tests {
     use super::*;
     use qrs_audio::devices::rank::rank_inputs;
+
+    #[test]
+    fn player_one_is_at_their_pan_in_the_menus_and_a_duet_and_in_the_middle_alone() {
+        let mut cfg = Config::default();
+        cfg.set(PAN_KEY, -0.4);
+        assert_eq!(first_pan(&cfg, None), 0.0, "Player 2 is off");
+        cfg.set(ON_KEY, true);
+        assert_eq!(first_pan(&cfg, None), -0.4);
+        assert_eq!(first_pan(&cfg, Some(true)), -0.4);
+        assert_eq!(first_pan(&cfg, Some(false)), 0.0);
+    }
 
     #[test]
     fn each_player_has_a_room_and_a_rig_of_their_own() {

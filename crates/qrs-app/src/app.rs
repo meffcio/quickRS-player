@@ -1596,13 +1596,8 @@ impl eframe::App for QuickRs {
         let room = self.room.as_ref().and_then(|r| r.second_tone());
         let in_duet = self.player.as_ref().is_some_and(|p| p.has_second());
         if let Some(e) = &engine {
-            // (Player 1's place between the speakers is for a duet: alone they are heard as ever)
-            let pan = if in_duet {
-                crate::duet::pan(&self.state.config, false)
-            } else {
-                0.0
-            };
-            e.set_guitar_pan(pan);
+            let song = self.player.as_ref().map(|p| p.has_second());
+            e.set_guitar_pan(crate::duet::first_pan(&self.state.config, song));
         }
         let menu_room = room.clone().filter(|_| !in_duet);
         self.state.second_menu =
